@@ -356,6 +356,8 @@ programmes = ["Normal", "Télétravail", "Vacances"]   # le premier est celui pa
 # away = "personnes:maison/everyone_away"            # facultatif : un point en lecture seule, vrai quand personne n'est là
 # away_delay = 30                                    # minutes d'absence avant d'agir (0 à 1440)
 # away_mode = "off"                                  # "off" (hors-gel) ou le nom d'un programme
+# anticipation = true                                # facultatif : démarrer les créneaux de confort en avance (voir plus bas)
+# max_anticipation_minutes = 120                     # la marge d'avance la plus grande accordée (0 à 480, 0 : off)
 ```
 
 - **`chauffage:maison`** : `programme` (choix parmi les noms, réglable) ; `today_as` (`none`,
@@ -436,6 +438,50 @@ programmes = ["Normal", "Télétravail", "Vacances"]   # le premier est celui pa
   avec des espaces autour ou de plus de 40 caractères, deux noms de même clé, un `away` qui n'est
   pas un point d'un autre appareil ou qui est une aide, un `away_mode` qui n'est ni `off` ni un
   programme, et une pièce d'id `maison` (l'appareil de la maison).
+
+### Le modèle thermique de la maison et le démarrage anticipé
+
+La maison apprend **son** modèle thermique sur ses propres cycles, sans aucune mesure à
+paramétrer : deux coefficients, tous deux auto-appris, gardés d'un redémarrage à l'autre,
+exposés en lecture sur `chauffage:maison` :
+
+- `heating_coeff` (°C/h) : la puissance de chauffe effective, vue sur les sondes des pièces —
+  la montée de température pendant que la maison chauffe, pertes comprises ;
+- `loss_coeff` (1/h) : la fuite vers l'extérieur — la descente une fois les vannes fermées ;
+- `heating_cycles` et `loss_cycles` : combien de cycles ont servi à apprendre chacun ;
+- avec `anticipation = true`, `anticipation_start` (RFC 3339) et
+  `anticipation_lead_minutes` (minutes d'avance) tant que le démarrage anticipé est en cours,
+  nuls sinon.
+
+Un **cycle** est une étendue où la demande de chaleur de la maison est constante (une pièce
+demande : la maison chauffe, sinon non), bornée par la température à l'extérieur
+(`dehors:meteo/temperature`). Une étendue de moins de 10 minutes, qui déplace la température de
+la maison de moins de 0,3 °C, ou pendant laquelle l'extérieur a été inconnu, est du bruit : elle
+n'enseigne rien. Une maison silencieuse plus de 5 minutes rend l'étendue en cours caduque.
+Chaque cycle appris ajuste le coefficient en moyenne exponentielle (le plus récent pèse 0,3),
+borné : chauffe entre 0,1 et 8 °C/h, pertes entre 0 et 0,5 1/h. **Le modèle n'est prêt qu'après
+3 cycles de chauffe et 2 de refroidissement** ; la température de la maison est la moyenne des
+sondes des pièces qui répondent, et tout point plus vieux de 30 minutes est ignoré (comme
+ailleurs).
+
+**Le démarrage anticipé** est facultatif (`anticipation = true`, défaut `false`) : tant que le
+modèle est prêt et que l'extérieur est connu, la maison cherche le **prochain créneau montant**
+du jour joué ; le temps qu'elle mettra à atteindre sa température, vu de la température
+actuelle de la maison et de l'extérieur (la solution exacte du modèle, arrondie **à la minute
+supérieure**), est sa marge d'avance. Si cette marge est d'au moins une minute et ne dépasse ni
+le temps restant avant le créneau ni `max_anticipation_minutes` (défaut 120, au plus 480,
+`0` coupe l'anticipation à elle seule), la maison **applique le créneau immédiatement** : la
+consigne des pièces concernées (`occupied_heating_setpoint`) passe à celle du créneau, une ligne
+de journal « Chauffage · <pièce> » par pièce, et les points `anticipation_start` /
+`anticipation_lead_minutes` de `chauffage:maison` tiennent le moment et la marge jusqu'à
+l'heure du créneau. Quand l'heure arrive, le programme reprend le pas comme s'il n'y avait eu
+rien (la pièce garde son créneau, le planificateur ne le reprend pas en arrière). L'anticipation
+ne s'applique jamais : en mode `off`, à une pièce en `heat` ou `off`, à une pièce dont la
+consigne est maintenue, ni à un créneau hors de portée à cet extérieur (l'état d'équilibre du
+modèle reste en dessous). Tout **rejeu de la maison** (changement de programme ou de jour,
+`system_mode` de la maison) annule le démarrage anticipé en cours et le planificateur reprend le
+pas. Le modèle, lui, continue de s'apprendre avec ou sans anticipation : c'est la maison qui
+s'entend, pas le réglage.
 
 ## `z2m` : Zigbee via Zigbee2MQTT (`crates/moli-z2m`)
 

@@ -206,6 +206,9 @@ timezone = "Europe/Paris"
 # away = "personnes:maison/everyone_away"              # optional: true when nobody is home
 # away_delay = 30                                      # minutes of absence before acting
 # away_mode = "off"                                    # "off" (frost guard) or a programme's name
+# anticipation = true                                  # optional: start the comfort steps early,
+#                                                      # the house learns its thermal model from its own cycles
+# max_anticipation_minutes = 120                       # the longest lead the early start may have (0 to 480)
 
 # Zigbee, through an existing Zigbee2MQTT bridge.
 [[driver]]

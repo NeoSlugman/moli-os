@@ -1,5 +1,5 @@
 <script>
-  import { hub, device, deviceKind, value, act, nameOf, reachable, num } from '../lib/home.svelte.js';
+  import { hub, device, deviceKind, value, act, nameOf, reachable, num, clock } from '../lib/home.svelte.js';
   import { t } from '../../lib/i18n.svelte.js';
   import Icon from '../ui/Icon.svelte';
   import Spark from '../ui/infra/Spark.svelte';
@@ -19,6 +19,10 @@
     Object.values(hub.devices)
       .filter((d) => isValve(d) && scheduleSpec(d))
       .sort((a, b) => nameOf(a.id).localeCompare(nameOf(b.id))),
+  );
+  // The house's thermal model, when the heating driver exposes it.
+  const house = $derived(
+    Object.values(hub.devices).find((d) => d.points.some((p) => p.key === 'heating_coeff')),
   );
 
   // The day each room's editor shows, chosen in its week.
@@ -84,8 +88,31 @@
     <p class="page-sub">{t('maison.chauffage.sous_titre')}</p>
   </header>
 
-  {#if !heaters.length && !rooms.length}
+  {#if !heaters.length && !rooms.length && !house}
     <p class="muted">{t('maison.chauffage.aucun')}</p>
+  {/if}
+
+  {#if house}
+    {@const id = house.id}
+    {@const heat = value(id, 'heating_coeff')}
+    {@const loss = value(id, 'loss_coeff')}
+    {@const start = value(id, 'anticipation_start')}
+    <div class="grid">
+      <section class="card" class:unreachable={!reachable(id)}>
+        <div class="card-head">
+          <h2><Icon name="home" size={18} />{t('maison.chauffage.maison.titre')}</h2>
+          {#if start != null}
+            <span class="state on">{t('maison.chauffage.maison.anticipation_actif', { heure: clock(Date.parse(start)), lead: value(id, 'anticipation_lead_minutes') ?? '' })}</span>
+          {/if}
+        </div>
+        <div class="facts">
+          {@render fact(t('maison.chauffage.maison.coeff_chauffage'), heat > 0 ? num(heat, 2) : t('maison.chauffage.maison.non_appris'))}
+          {@render fact(t('maison.chauffage.maison.coeff_pertes'), loss > 0 ? num(loss, 2) : t('maison.chauffage.maison.non_appris'))}
+          {@render fact(t('maison.chauffage.maison.cycles_chauffage'), num(value(id, 'heating_cycles')))}
+          {@render fact(t('maison.chauffage.maison.cycles_refroidissement'), num(value(id, 'loss_cycles')))}
+        </div>
+      </section>
+    </div>
   {/if}
 
   {#if rooms.length}

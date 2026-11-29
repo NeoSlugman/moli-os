@@ -34,7 +34,12 @@
 //!
 //! With `[heating_house]`, the house's programmes and `chauffage:maison`
 //! ([`house`]): each room keeps a week per programme, and its
-//! `weekly_schedule_<day>` are the chosen programme's.
+//! `weekly_schedule_<day>` are the chosen programme's. The house also keeps
+//! a thermal model learned from its own cycles ([`thermal`]): two
+//! coefficients (`heating_coeff` °C/h, `loss_coeff` 1/h) and, when
+//! `anticipation = true`, an early start of the rising comfort steps
+//! (`anticipation_start` RFC 3339, `anticipation_lead_minutes`), against the
+//! outside temperature (`dehors:meteo/temperature`, when that driver exists).
 //!
 //! ```toml
 //! [[heating]]
@@ -72,6 +77,7 @@ pub mod house;
 pub mod regulation;
 pub mod schedule;
 pub mod temporary;
+pub mod thermal;
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -92,6 +98,10 @@ use temporary::{Boost, MAX_MINUTES, Timed};
 
 /// The instance that runs the rooms.
 pub const INSTANCE: &str = "chauffage";
+
+/// The outside air temperature the house's thermal model learns and predicts
+/// against: the outdoor driver's reading, when that driver is present.
+pub const OUTDOOR: &str = "dehors:meteo/temperature";
 
 /// How often the schedule and the valves are looked at.
 const TICK: Duration = Duration::from_secs(60);
@@ -310,6 +320,12 @@ pub struct Heating {
     airing_hold: Duration,
     fresh: Duration,
     minute: Duration,
+    /// The house's thermal model ([`thermal`]): a segment shorter than this
+    /// or moving less than [`Self::min_delta`] is noise, and a quiet stretch
+    /// longer than this voids the segment in flight.
+    min_segment: Duration,
+    min_delta: f64,
+    max_gap: Duration,
     /// The absence point said once to be writable.
     away_refused: AtomicBool,
 }
@@ -331,6 +347,9 @@ impl Heating {
             airing_hold: hand::AIRING_HOLD,
             fresh: FRESH,
             minute: Duration::from_secs(60),
+            min_segment: thermal::MIN_SEGMENT,
+            min_delta: thermal::MIN_DELTA,
+            max_gap: thermal::MAX_GAP,
             away_refused: AtomicBool::new(false),
         }
     }
@@ -461,6 +480,15 @@ impl RoomRun {
         let until_ms = holds.filter(|h| h.kind == kind).map(|h| h.until_ms).max()?;
         Some(hand::Hold { kind, until_ms })
     }
+}
+
+/// A room's step in force and its next rising step in the day being played:
+/// how far away it is, which index, and the temperature it reaches.
+#[derive(Debug)]
+struct RoomRise {
+    room: usize,
+    current: f64,
+    next: Option<(u64, usize, f64)>,
 }
 
 /// What the house has every room play: its chosen programme (whose days
@@ -1060,7 +1088,10 @@ impl Heating {
         }
     }
 
-    /// In `auto`, a new step of the schedule becomes the room's setpoint.
+    /// In `auto`, a new step of the schedule becomes the room's setpoint. A
+    /// later step of the day already in force early (the house's
+    /// anticipation, [`Self::anticipate`]) is not taken back: it holds
+    /// until its hour, and the schedule takes over as usual from there.
     fn follow(&self, ctx: &DriverCtx, run: &mut RoomRun, play: Play) {
         if run.playing(play) != Mode::Auto {
             return;
@@ -1071,6 +1102,9 @@ impl Heating {
             return;
         };
         if run.step != Some((day, index)) {
+            if run.step.is_some_and(|(d, i)| d == day && i > index) {
+                return;
+            }
             run.step = Some((day, index));
             // Held: the step is applied when the hold ends.
             if run.setpoint_hold.is_some() {
@@ -1105,6 +1139,199 @@ impl Heating {
         };
         let boost = run.boost.map(|b| b.timed.left(now));
         setpoint.into_iter().chain(boost).min()
+    }
+
+    /// The house's thermal model, tick after tick: the coefficients are
+    /// learned from the house's own cycles ([`thermal`]), and when the house
+    /// asks for anticipation, the soonest rising comfort step is started
+    /// early enough for the house to be at temperature at the step's hour.
+    fn house_thermal(
+        &self,
+        ctx: &DriverCtx,
+        house: &House,
+        (hrun, runs): (&mut HouseRun, &mut [RoomRun]),
+    ) {
+        let house_t = self.house_temperature();
+        let t_out = self.fresh(OUTDOOR);
+        let demand = runs.iter().any(|r| r.demand == Some(true));
+        if let Some(t) = house_t
+            && let Some(segment) = hrun.tracker.sample(now_ms(), Some(t), t_out, demand)
+        {
+            let _ = hrun
+                .thermal
+                .absorb(segment, self.min_segment, self.min_delta);
+        }
+        Self::show_thermal(ctx, hrun);
+        self.anticipate(ctx, house, hrun, runs, (house_t, t_out));
+    }
+
+    /// The house's temperature: the mean of the rooms' fresh sensors;
+    /// `None` when no room answers.
+    fn house_temperature(&self) -> Option<f64> {
+        let mut sum = 0.0;
+        let mut n = 0u32;
+        for room in &self.rooms {
+            if let Some(t) = self.fresh(&room.sensor) {
+                sum += t;
+                n += 1;
+            }
+        }
+        (n > 0).then_some(sum / f64::from(n))
+    }
+
+    /// The early start: with a ready model, a known outside, and the
+    /// house's `anticipation` on, the soonest rising comfort step is
+    /// applied now, its lead the predicted time to reach it. Never applied
+    /// in `off`, and never to a room outside the house's choice (a person's
+    /// order, a room in `heat`, or a setpoint held).
+    fn anticipate(
+        &self,
+        ctx: &DriverCtx,
+        house: &House,
+        hrun: &mut HouseRun,
+        runs: &mut [RoomRun],
+        (house_t, t_out): (Option<f64>, Option<f64>),
+    ) {
+        let (Some(t_in), Some(out)) = (house_t, t_out) else {
+            return;
+        };
+        if !house.anticipation || house.max_anticipation_minutes == 0 || !hrun.thermal.ready() {
+            return;
+        }
+        let play = hrun.playing();
+        let (today, minute) = local(&self.zone);
+        let day = play.day.unwrap_or(today);
+        let mut rises: Vec<RoomRise> = Vec::new();
+        for (i, (_room, run)) in self.rooms.iter().zip(runs.iter()).enumerate() {
+            let steps = run.day(run.programme(play), day);
+            let Some((idx, cur)) = step_at(steps, minute) else {
+                continue;
+            };
+            let next = steps
+                .iter()
+                .enumerate()
+                .skip(idx + 1)
+                .find(|(_, s)| s.temp > cur)
+                .map(|(idx2, s)| (u64::from(s.minute) - u64::from(minute), idx2, s.temp));
+            rises.push(RoomRise {
+                room: i,
+                current: cur,
+                next,
+            });
+        }
+        let Some(delta) = rises.iter().filter_map(|r| r.next.map(|(d, ..)| d)).min() else {
+            return;
+        };
+        // The house's comfort at that hour: a room rising at the hour
+        // contributes its new temperature, the rest keep their current step.
+        let mut target_sum = 0.0;
+        for r in &rises {
+            target_sum += r
+                .next
+                .as_ref()
+                .filter(|(d, ..)| *d == delta)
+                .map_or(r.current, |(_, _, t)| *t);
+        }
+        let target = target_sum / f64::from(i32::try_from(rises.len()).unwrap_or(i32::MAX));
+        let Some(lead) =
+            hrun.thermal
+                .lead_minutes(t_in, out, target, house.max_anticipation_minutes)
+        else {
+            return;
+        };
+        if lead == 0 || u64::from(lead) < delta {
+            return;
+        }
+        let mut applied = false;
+        for r in &rises {
+            let Some((d2, step_idx, temp)) = r.next else {
+                continue;
+            };
+            if d2 != delta {
+                continue;
+            }
+            let run = &mut runs[r.room];
+            if run.playing(play) != Mode::Auto
+                || run.outside
+                || run.setpoint_hold.is_some()
+                || run.step == Some((day, step_idx))
+            {
+                continue;
+            }
+            let room = &self.rooms[r.room];
+            let old = run.setpoint;
+            run.step = Some((day, step_idx));
+            run.setpoint = temp;
+            run.changed();
+            ctx.set_state(&run.id, "occupied_heating_setpoint", Value::Float(temp));
+            // Both values come from the same schedule parse, so exact
+            // equality is the right test here.
+            #[allow(clippy::float_cmp)]
+            if old != temp {
+                self.journal(
+                    room,
+                    run,
+                    "occupied_heating_setpoint",
+                    Value::Float(old),
+                    Value::Float(temp),
+                );
+            }
+            applied = true;
+        }
+        if applied {
+            let now = now_ms();
+            hrun.anticipation = Some((now, lead, now.saturating_add(delta.saturating_mul(60_000))));
+            tracing::info!(
+                lead_minutes = lead,
+                "heating: the house starts its comfort early"
+            );
+        }
+    }
+
+    /// The house's thermal points: the coefficients, the learned cycles,
+    /// and the early start in force (or its absence).
+    fn show_thermal(ctx: &DriverCtx, hrun: &HouseRun) {
+        let model = hrun.thermal;
+        ctx.set_state(
+            &hrun.id,
+            "heating_coeff",
+            Value::Float((model.heat() * 100.0).round() / 100.0),
+        );
+        ctx.set_state(
+            &hrun.id,
+            "loss_coeff",
+            Value::Float((model.loss() * 1000.0).round() / 1000.0),
+        );
+        ctx.set_state(
+            &hrun.id,
+            "heating_cycles",
+            Value::Int(i64::from(model.heat_samples())),
+        );
+        ctx.set_state(
+            &hrun.id,
+            "loss_cycles",
+            Value::Int(i64::from(model.loss_samples())),
+        );
+        let (start_ms, lead) = hrun
+            .anticipation
+            .filter(|(_, _, until_ms)| now_ms() < *until_ms)
+            .map_or((0, 0), |(start_ms, lead, _)| (start_ms, lead));
+        let start = if start_ms > 0 {
+            jiff::Timestamp::from_millisecond(i64::try_from(start_ms).unwrap_or(0))
+                .ok()
+                .map_or(Value::Null, |t| {
+                    let s = t.to_string();
+                    Value::from(s.as_str())
+                })
+        } else {
+            Value::Null
+        };
+        ctx.set_state(&hrun.id, "anticipation_start", start);
+        ctx.set_state(
+            &hrun.id,
+            "anticipation_lead_minutes",
+            Value::Int(i64::from(lead)),
+        );
     }
 
     /// Journals a change the room made on its own, as « Heating · <room> ».
@@ -1661,6 +1888,7 @@ impl Driver for Heating {
                         let settled = started.elapsed() >= self.settle;
                         if let (Some(house), Some(h)) = (house, hrun.as_mut()) {
                             self.house_tick(ctx, house, (h, &mut runs));
+                            self.house_thermal(ctx, house, (h, &mut runs));
                         }
                         let play = play(&hrun);
                         for (room, run) in self.rooms.iter().zip(&mut runs) {

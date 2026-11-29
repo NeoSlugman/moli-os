@@ -15,6 +15,11 @@
 //!   which lifts the absence until the next return. A person's order to a
 //!   room takes that room out of it (its own `away_lifted`). Both, and the
 //!   absence itself, are kept across a restart.
+//! - the house's thermal model, learned from its own cycles (any
+//!   `[heating_house]`): `heating_coeff` (°C/h) and `loss_coeff` (1/h) with
+//!   their `heating_cycles` and `loss_cycles`; with `anticipation`,
+//!   `anticipation_start` (RFC 3339) and `anticipation_lead_minutes` while
+//!   a comfort step was started early.
 //!
 //! Each room keeps one week per programme, `weekly_schedule_<key>_<day>`
 //! ([`key`]); a day never set (empty) plays the first programme's. Its
@@ -26,6 +31,8 @@
 //! away = "personnes:maison/everyone_away"             # optional
 //! away_delay = 30                                     # minutes
 //! away_mode = "off"                                   # or a programme's name
+//! anticipation = true                                 # start comfort steps early
+//! max_anticipation_minutes = 120                      # the longest early start
 //! ```
 
 use std::collections::HashSet;
@@ -34,11 +41,12 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use anyhow::ensure;
-use moli_core::{Access, Device, DeviceId, Kind, PointId, PointSpec, Semantic, Value};
+use moli_core::{Access, Device, DeviceId, Kind, PointId, PointSpec, Semantic, Unit, Value};
 use moli_runtime::{CommandRequest, DriverCtx};
 use serde::Deserialize;
 
 use crate::schedule::DAYS;
+use crate::thermal;
 use crate::{
     Heating, INSTANCE, Mode, Overlay, Play, Room, RoomRun, by_person, flag, is_point, show_weeks,
     text, valve_devices,
@@ -49,6 +57,9 @@ pub const DEVICE: &str = "maison";
 const MAX_PROGRAMMES: usize = 8;
 const MAX_NAME: usize = 40;
 const MAX_DELAY: u32 = 24 * 60;
+/// The longest a comfort step may be started early: 8 hours covers a whole
+/// morning warm-up without ever anticipating the day before.
+pub const MAX_ANTICIPATION: u32 = 8 * 60;
 const HOUSE_MODES: [&str; 2] = ["auto", "off"];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -66,6 +77,16 @@ pub struct House {
     /// `off` (every room to frost guard) or a programme's name.
     #[serde(default = "default_away_mode")]
     pub away_mode: String,
+    /// Start the programme's rising steps early so the house is at comfort
+    /// when the step's hour comes ([`crate::thermal`]). The coefficients are
+    /// learned and shown either way; only the early start is gated by this
+    /// flag, so the default (false) changes nothing.
+    #[serde(default)]
+    pub anticipation: bool,
+    /// The longest the house may start a comfort step early (minutes); 0
+    /// switches the anticipation off even with `anticipation = true`.
+    #[serde(default = "default_max_anticipation")]
+    pub max_anticipation_minutes: u32,
 }
 
 fn default_delay() -> u32 {
@@ -73,6 +94,43 @@ fn default_delay() -> u32 {
 }
 fn default_away_mode() -> String {
     "off".into()
+}
+fn default_max_anticipation() -> u32 {
+    120
+}
+
+/// A read-only whole count (the learned cycles, the lead in minutes).
+fn cycles(key: &str, label: String) -> PointSpec {
+    PointSpec {
+        key: key.into(),
+        label: label.into(),
+        kind: Kind::Numeric {
+            min: Some(0.0),
+            max: None,
+            step: Some(1.0),
+        },
+        access: Access {
+            read: true,
+            write: false,
+        },
+        unit: None,
+        semantic: Semantic::Other,
+    }
+}
+
+/// A read-only dated text (RFC 3339), empty without one.
+fn until(key: &str, label: String) -> PointSpec {
+    PointSpec {
+        key: key.into(),
+        label: label.into(),
+        kind: Kind::Text,
+        access: Access {
+            read: true,
+            write: false,
+        },
+        unit: None,
+        semantic: Semantic::Other,
+    }
 }
 
 impl House {
@@ -158,6 +216,10 @@ pub fn check(house: &House, rooms: &[Room]) -> anyhow::Result<()> {
         "[heating_house] away_delay: {MAX_DELAY} minutes at most"
     );
     ensure!(
+        house.max_anticipation_minutes <= MAX_ANTICIPATION,
+        "[heating_house] max_anticipation_minutes: {MAX_ANTICIPATION} minutes at most"
+    );
+    ensure!(
         house.away_mode == "off" || house.position(&house.away_mode).is_some(),
         "[heating_house] away_mode {:?}: \"off\" or one of the programmes",
         house.away_mode
@@ -176,6 +238,13 @@ pub(crate) struct HouseRun {
     /// What the absence plays.
     away_mode: Overlay,
     away: Away,
+    /// The house's learned thermal model (kept across restarts).
+    pub(crate) thermal: thermal::ThermalModel,
+    /// The house's demand-split tracker (never kept across a restart).
+    pub(crate) tracker: thermal::SegmentTracker,
+    /// The early start in force: (moment it was applied, lead in minutes,
+    /// the nominal step time it was pulled forward to).
+    pub(crate) anticipation: Option<(u64, u32, u64)>,
 }
 
 impl HouseRun {
@@ -259,6 +328,55 @@ pub(crate) fn house_device(ctx: &DriverCtx, house: &House, rooms: &[Room]) -> De
             moli_i18n::tr!("pilotes.chauffage.maison.absence_levee"),
         ));
     }
+    // The house's thermal model, learned from its own cycles ([`crate::thermal`]):
+    // the two coefficients, the cycles that fed each, and the early start in
+    // force (its moment and its lead, `null`/0 without one).
+    points.push(PointSpec {
+        key: "heating_coeff".into(),
+        label: moli_i18n::tr!("pilotes.chauffage.maison.coeff_chauffage").into(),
+        kind: Kind::Numeric {
+            min: Some(thermal::HEAT_RANGE.0),
+            max: Some(thermal::HEAT_RANGE.1),
+            step: None,
+        },
+        access: Access {
+            read: true,
+            write: false,
+        },
+        unit: Some(Unit::Other("°C/h".into())),
+        semantic: Semantic::Other,
+    });
+    points.push(PointSpec {
+        key: "loss_coeff".into(),
+        label: moli_i18n::tr!("pilotes.chauffage.maison.coeff_pertes").into(),
+        kind: Kind::Numeric {
+            min: Some(thermal::LOSS_RANGE.0),
+            max: Some(thermal::LOSS_RANGE.1),
+            step: None,
+        },
+        access: Access {
+            read: true,
+            write: false,
+        },
+        unit: Some(Unit::Other("1/h".into())),
+        semantic: Semantic::Other,
+    });
+    points.push(cycles(
+        "heating_cycles",
+        moli_i18n::tr!("pilotes.chauffage.maison.cycles_chauffage"),
+    ));
+    points.push(cycles(
+        "loss_cycles",
+        moli_i18n::tr!("pilotes.chauffage.maison.cycles_refroidissement"),
+    ));
+    points.push(until(
+        "anticipation_start",
+        moli_i18n::tr!("pilotes.chauffage.maison.anticipation_depart"),
+    ));
+    points.push(cycles(
+        "anticipation_lead_minutes",
+        moli_i18n::tr!("pilotes.chauffage.maison.marge_anticipation"),
+    ));
     let mut members: Vec<DeviceId> = rooms.iter().map(|r| ctx.device_id(&r.id)).collect();
     for device in rooms.iter().flat_map(valve_devices) {
         if !members.contains(&device) {
@@ -306,6 +424,22 @@ impl Heating {
         let was = |key: &str| watched && ctx.current(&id, key) == Some(Value::Bool(true));
         let applied = was("away");
         let lifted = applied && was("away_lifted");
+        // The learned coefficients come back bounded (0.0 stays « not learned »).
+        let coeff = |key: &str| {
+            ctx.current(&id, key)
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+        };
+        let cycles = |key: &str| match ctx.current(&id, key) {
+            Some(Value::Int(n)) => u32::try_from(n).unwrap_or(0),
+            _ => 0,
+        };
+        let thermal = thermal::ThermalModel::restore(
+            coeff("heating_coeff"),
+            coeff("loss_coeff"),
+            cycles("heating_cycles"),
+            cycles("loss_cycles"),
+        );
         let run = HouseRun {
             id,
             chosen: Play {
@@ -323,6 +457,9 @@ impl Heating {
                 applied,
                 lifted,
             },
+            thermal,
+            tracker: thermal::SegmentTracker::new(self.max_gap),
+            anticipation: None,
         };
         ctx.set_state(
             &run.id,
@@ -362,8 +499,17 @@ impl Heating {
     /// Every room plays the house's programme and day again: its step in
     /// force is applied anew, over a setpoint held too (`all`: in every
     /// room; else in those the absence reaches, a room a person took out of
-    /// it keeping what it was given).
-    fn replay(&self, ctx: &DriverCtx, play: Play, runs: &mut [RoomRun], all: bool) {
+    /// it keeping what it was given). An early start is voided: the choice
+    /// it anticipated is no longer the one played.
+    fn replay(
+        &self,
+        ctx: &DriverCtx,
+        hrun: &mut HouseRun,
+        play: Play,
+        runs: &mut [RoomRun],
+        all: bool,
+    ) {
+        hrun.anticipation = None;
         for (room, run) in self.rooms.iter().zip(runs.iter_mut()) {
             show_weeks(ctx, run, self.house.as_ref(), play.programme);
             if !all && run.outside {
@@ -378,7 +524,7 @@ impl Heating {
     /// The absence starts (`starting`) or ends playing: in each room it
     /// reaches, the valves get what the room now plays soon, whatever was
     /// turned on them by hand or held; its start ends the boosts too.
-    fn turn(&self, ctx: &DriverCtx, hrun: &HouseRun, runs: &mut [RoomRun], starting: bool) {
+    fn turn(&self, ctx: &DriverCtx, hrun: &mut HouseRun, runs: &mut [RoomRun], starting: bool) {
         for (room, run) in self.rooms.iter().zip(runs.iter_mut()) {
             if run.outside {
                 continue;
@@ -388,7 +534,7 @@ impl Heating {
             }
             run.changed();
         }
-        self.replay(ctx, hrun.playing(), runs, false);
+        self.replay(ctx, hrun, hrun.playing(), runs, false);
     }
 
     /// A person set the house's programme or mode: the absence, if it
@@ -415,6 +561,8 @@ impl Heating {
     ) {
         hrun.off = off;
         ctx.set_state(&hrun.id, "system_mode", Value::from(house_mode(off)));
+        // A whole-house mode change voids the early start in force.
+        hrun.anticipation = None;
         let mode = if off { Mode::Off } else { Mode::Auto };
         for (room, run) in self.rooms.iter().zip(runs.iter_mut()) {
             self.set_mode(ctx, (room, run), mode, hrun.playing());
@@ -450,7 +598,7 @@ impl Heating {
                     if person {
                         self.lift(ctx, hrun, runs);
                     }
-                    self.replay(ctx, hrun.playing(), runs, true);
+                    self.replay(ctx, hrun, hrun.playing(), runs, true);
                     Ok(())
                 }
                 None => Err(moli_i18n::tr!("pilotes.chauffage.maison.programme_refuse")),
@@ -494,7 +642,7 @@ impl Heating {
             "today_as",
             Value::from(day.map_or("none", |d| DAYS[d])),
         );
-        self.replay(ctx, hrun.playing(), runs, true);
+        self.replay(ctx, hrun, hrun.playing(), runs, true);
     }
 
     /// `today_as` over at midnight, and the detected absence.

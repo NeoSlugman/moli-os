@@ -144,6 +144,44 @@ impl Driver for Valves {
     }
 }
 
+/// The outside air: one writable temperature, as `dehors:meteo` reports it.
+#[derive(Debug)]
+struct Dehors;
+
+impl Driver for Dehors {
+    fn kind(&self) -> &'static str {
+        "dehors"
+    }
+
+    fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let id = ctx.device_id("meteo");
+            ctx.upsert_device(Device {
+                id: id.clone(),
+                instance: ctx.instance().clone(),
+                native_name: "meteo".into(),
+                manufacturer: None,
+                model: None,
+                description: None,
+                native_room: None,
+                members: Vec::new(),
+                points: vec![setpoint_point(
+                    "temperature",
+                    Unit::Celsius,
+                    Semantic::Temperature,
+                )],
+            });
+            ctx.set_state(&id, "temperature", Value::Float(5.0));
+            ctx.ready();
+            while let Some(command) = ctx.next_command().await {
+                ctx.set_state(&command.device.id, &command.key, command.value.clone());
+                command.reply(Ok(()));
+            }
+            Ok(())
+        })
+    }
+}
+
 fn rooms() -> Vec<Room> {
     #[derive(Deserialize)]
     struct File {
@@ -241,6 +279,30 @@ async fn stand_ins_with(options: HubOptions) -> (Hub, CancellationToken) {
     );
     until(&hub, "maison:volume/value", 16.0).await;
     until(&hub, "vannes:v/sp", 16.0).await;
+    (hub, cancel)
+}
+
+/// The stand-ins with the outside stand-in added: the house's thermal model
+/// learns against `dehors:meteo/temperature`.
+async fn stand_ins_with_outside() -> (Hub, CancellationToken) {
+    let (hub, cancel) = stand_ins_with(HubOptions::default()).await;
+    spawn_driver(
+        &hub,
+        InstanceId::from("dehors"),
+        Arc::new(Dehors),
+        cancel.clone(),
+    );
+    (hub, cancel)
+}
+
+/// The house with the outside stand-in, stopped by `cancel`.
+async fn house_with_outside(
+    rooms: Vec<Room>,
+    house: Option<House>,
+    tune: impl FnOnce(&mut Heating),
+) -> (Hub, CancellationToken) {
+    let (hub, cancel) = stand_ins_with_outside().await;
+    start(&hub, rooms, house, tune, &cancel);
     (hub, cancel)
 }
 
@@ -1695,4 +1757,187 @@ fn a_bad_house_is_refused() {
     taken[0].id = house::DEVICE.into();
     assert!(house::check(&good(), &taken).is_err());
     assert!(house::check(&good(), &[]).is_err());
+}
+
+// The house's thermal model: its coefficients, learned from the cycles the
+// house itself runs, and the early start of its comfort steps.
+
+const HOUSE: &str = r#"
+    [heating_house]
+    programmes = ["Normal"]
+"#;
+
+const HOUSE_ANTICIPATING: &str = r#"
+    [heating_house]
+    programmes = ["Normal"]
+    anticipation = true
+"#;
+
+/// The house whose thermal model learns in seconds: fast ticks, no noise
+/// floor (a segment of any length, any move, counts).
+fn tune_thermal(h: &mut Heating) {
+    h.tick = Duration::from_millis(20);
+    h.min_segment = Duration::ZERO;
+    h.min_delta = 0.0;
+}
+
+/// Teach the house: the room's sensor alternates 15/21 °C against a 5 °C
+/// outside, closing three cooling and three heating segments, each fast
+/// enough to clamp the model at its bounds.
+async fn teach_the_house(hub: &Hub) {
+    // The outside must be known, with at least one quiet sample in flight,
+    // before the first flip can close a segment valid for learning.
+    until(hub, "dehors:meteo/temperature", 5.0).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // 15 °C under the setpoint: the house heats; 21 °C over: it rests. Each
+    // state is held a full tick so the stretch it closes has the outside's
+    // average, and each fast stretch clamps the model at its bounds.
+    let mut expected = 1.0;
+    for (i, t) in [15.0, 21.0, 15.0, 21.0, 15.0, 21.0].into_iter().enumerate() {
+        order(hub, "maison:piece/value", Value::Float(t))
+            .await
+            .unwrap();
+        // The even flips close a cooling stretch, the odd ones a heating one.
+        let point = if i % 2 == 0 {
+            "chauffage:maison/loss_cycles"
+        } else {
+            "chauffage:maison/heating_cycles"
+        };
+        until(hub, point, expected).await;
+        if i % 2 == 1 {
+            expected += 1.0;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    until(hub, "chauffage:maison/heating_coeff", 8.0).await;
+    until(hub, "chauffage:maison/loss_coeff", 0.5).await;
+}
+
+/// The local minute (the tests' zone is UTC), and whether a step two
+/// minutes ahead fits in the day.
+fn minute_from_now() -> Option<u16> {
+    let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+    let minute = u16::from(now.hour().unsigned_abs()) * 60 + u16::from(now.minute().unsigned_abs());
+    (u32::from(minute) + 2 <= 1439).then_some(minute)
+}
+
+#[tokio::test]
+async fn the_house_learns_its_coefficients_from_its_own_cycles() {
+    let (hub, cancel) = house_with_outside(rooms(), Some(table(HOUSE)), tune_thermal).await;
+    // Not learned: nothing is learned, nothing promised.
+    until(&hub, "chauffage:maison/heating_coeff", 0.0).await;
+    until(&hub, "chauffage:maison/loss_coeff", 0.0).await;
+    until(&hub, "chauffage:maison/heating_cycles", 0.0).await;
+    until(&hub, "chauffage:maison/loss_cycles", 0.0).await;
+    teach_the_house(&hub).await;
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn the_house_starts_its_comfort_early_when_anticipation_is_on() {
+    let (hub, cancel) =
+        house_with_outside(rooms(), Some(table(HOUSE_ANTICIPATING)), tune_thermal).await;
+    teach_the_house(&hub).await;
+    // The house stands at 19.8 °C against a 20 °C outside: its 20 °C step
+    // needs a minute and a half, so two minutes of lead, learned.
+    order(&hub, "maison:piece/value", Value::Float(19.8))
+        .await
+        .unwrap();
+    order(&hub, "dehors:meteo/temperature", Value::Float(20.0))
+        .await
+        .unwrap();
+    let Some(minute) = minute_from_now() else {
+        cancel.cancel();
+        return; // two minutes to the day's end: the step does not fit
+    };
+    let rise = u32::from(minute) + 2;
+    let (today, _) = days();
+    order(
+        &hub,
+        &format!("chauffage:parents/weekly_schedule_{today}"),
+        Value::from(format!("00:00/17 {:02}:{:02}/20", rise / 60, rise % 60).as_str()),
+    )
+    .await
+    .unwrap();
+    until(&hub, "chauffage:parents/occupied_heating_setpoint", 17.0).await;
+    // The nominal start of the rise's minute, on the wall clock.
+    let now_ms: u64 = jiff::Timestamp::now().as_millisecond().try_into().unwrap();
+    let nominal_ms = now_ms - now_ms % 60_000 + u64::from(rise - u32::from(minute)) * 60_000;
+    // The 20 °C step is started early, its lead two minutes.
+    until(&hub, "chauffage:parents/occupied_heating_setpoint", 20.0).await;
+    let written = hub
+        .state(&point("chauffage:parents/occupied_heating_setpoint"))
+        .unwrap()
+        .ts;
+    assert!(
+        written < nominal_ms,
+        "written at {written}, the step's hour at {nominal_ms}"
+    );
+    until(&hub, "chauffage:maison/anticipation_lead_minutes", 2.0).await;
+    for _ in 0..300 {
+        if hub
+            .state(&point("chauffage:maison/anticipation_start"))
+            .is_some_and(|s| !matches!(s.value, Value::Null))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        hub.state(&point("chauffage:maison/anticipation_start"))
+            .is_some_and(|s| !matches!(s.value, Value::Null)),
+        "the early start is shown"
+    );
+    // The room's setpoint moved on the house's own account.
+    assert!(
+        journaled(&hub)
+            .iter()
+            .any(|(k, from, to)| k == "occupied_heating_setpoint"
+                && from == &Value::Float(17.0)
+                && to == &Value::Float(20.0))
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn without_anticipation_the_comfort_starts_at_its_own_hour() {
+    let (hub, cancel) = house_with_outside(rooms(), Some(table(HOUSE)), tune_thermal).await;
+    teach_the_house(&hub).await;
+    order(&hub, "maison:piece/value", Value::Float(19.8))
+        .await
+        .unwrap();
+    order(&hub, "dehors:meteo/temperature", Value::Float(20.0))
+        .await
+        .unwrap();
+    let Some(minute) = minute_from_now() else {
+        cancel.cancel();
+        return;
+    };
+    let rise = u32::from(minute) + 2;
+    let (today, _) = days();
+    order(
+        &hub,
+        &format!("chauffage:parents/weekly_schedule_{today}"),
+        Value::from(format!("00:00/17 {:02}:{:02}/20", rise / 60, rise % 60).as_str()),
+    )
+    .await
+    .unwrap();
+    until(&hub, "chauffage:parents/occupied_heating_setpoint", 17.0).await;
+    // The model is ready and the outside known: the house may start early,
+    // it does not.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        hub.state(&point("chauffage:parents/occupied_heating_setpoint"))
+            .unwrap()
+            .value,
+        Value::Float(17.0)
+    );
+    until(&hub, "chauffage:maison/anticipation_lead_minutes", 0.0).await;
+    assert_eq!(
+        hub.state(&point("chauffage:maison/anticipation_start"))
+            .unwrap()
+            .value,
+        Value::Null
+    );
+    cancel.cancel();
 }

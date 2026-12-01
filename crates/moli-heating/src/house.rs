@@ -335,7 +335,10 @@ pub(crate) fn house_device(ctx: &DriverCtx, house: &House, rooms: &[Room]) -> De
         key: "heating_coeff".into(),
         label: moli_i18n::tr!("pilotes.chauffage.maison.coeff_chauffage").into(),
         kind: Kind::Numeric {
-            min: Some(thermal::HEAT_RANGE.0),
+            // 0.0 means « nothing learned yet » (the same marker [`thermal`]
+            // keeps across a restart); what the model learns stays inside
+            // `HEAT_RANGE`.
+            min: Some(0.0),
             max: Some(thermal::HEAT_RANGE.1),
             step: None,
         },

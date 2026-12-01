@@ -75,7 +75,7 @@
   "energie.range.hour": "24 h",
   "energie.range.day": "30 days",
   "energie.range.month": "12 months",
-  "energie.abonnement": "On a {power} plan",
+  "energie.tension_actuelle": "Current voltage: {value}",
   "energie.estime": "≈ estimated",
   "energie.estime_ampoules": "Estimated from the bulbs’ model and state (not measured)",
   "energie.estime_ampoule": "Estimated from the bulb model and its state (not measured)",

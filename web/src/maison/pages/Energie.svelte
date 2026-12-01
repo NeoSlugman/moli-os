@@ -1,8 +1,8 @@
 <script>
   import { onMount } from 'svelte';
   import { home, hub, value, isOn, nameOf, deviceKind, doorOpen, act } from '../lib/home.svelte.js';
-  import { isValve } from '../lib/capabilities.js';
-  import { energy, useEnergy, euros, kwh, watts, power, liveLook, billOf } from '../lib/energy-live.svelte.js';
+  import { isValve, voltagePoint } from '../lib/capabilities.js';
+  import { energy, useEnergy, euros, kwh, watts, power, volts, liveLook, billOf } from '../lib/energy-live.svelte.js';
   import { offPeak, nextChange, clockText, minutesText, windowText, baseload, prices, advise } from '../lib/energy-advice.js';
   import { t, locale } from '../../lib/i18n.svelte.js';
   import Icon from '../ui/Icon.svelte';
@@ -50,6 +50,20 @@
   const now = $derived(total ? livePower(total.power, total.power_w) : null);
   const meterNow = $derived(s?.live ? livePower(s.live.point, s.live.value) : null);
   const look = $derived(liveLook(meterNow, s?.live?.warn));
+
+  // The phase-1 voltage of the live meter's device (semantic `voltage`:
+  // Linky's `voltage_1`, a teleinfo profile's `tension`): the meter bar's
+  // tooltip, in place of the plan reference.
+  const liveVoltage = $derived.by(() => {
+    const point = s?.live?.point;
+    if (!point) return null;
+    const i = point.indexOf('/');
+    if (i < 0) return null;
+    const device = hub.devices[point.slice(0, i)];
+    const key = voltagePoint(device)?.key;
+    const v = key != null ? device?.state?.[key]?.value : null;
+    return typeof v === 'number' ? v : null;
+  });
 
   // Appliances measured at their plug: shown inside their circuit, or
   // inside what no circuit explains (never added on top).
@@ -265,7 +279,7 @@
         <span class="eyebrow">{t('energie.now.titre')}</span>
         {#if s.live}
           <strong class="big num">{power(meterNow, s.live.unit)}</strong>
-          <div class="meter" title={t('energie.abonnement', { power: power(s.live.max, s.live.unit) })}>
+          <div class="meter" title={liveVoltage != null ? t('energie.tension_actuelle', { value: volts(liveVoltage) }) : null}>
             <i style:width="{Math.min(100, ((meterNow ?? 0) / s.live.max) * 100)}%"></i>
             <b style:left="{(s.live.warn / s.live.max) * 100}%"></b>
           </div>

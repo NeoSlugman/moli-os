@@ -430,8 +430,19 @@ async fn a_valve_turned_by_hand_is_left_as_it_is_for_a_while() {
         panic!("an end expected");
     };
     let end: jiff::Timestamp = end.parse().unwrap();
-    let left = end.duration_since(jiff::Timestamp::now()).as_secs();
-    assert!((7100..=7200).contains(&left), "{left} s left");
+    let now = jiff::Timestamp::now();
+    let left = end.duration_since(now).as_secs();
+    // Two hours, cut short when the schedule speaks again first: this day's
+    // only step is its first, so its next word is midnight (the tests' zone).
+    let zoned = now.to_zoned(jiff::tz::TimeZone::UTC);
+    let since_midnight = u32::from(zoned.hour().unsigned_abs()) * 3_600
+        + u32::from(zoned.minute().unsigned_abs()) * 60
+        + u32::from(zoned.second().unsigned_abs());
+    let promised = 7_200i64.min(i64::from(24 * 3_600 - since_midnight));
+    assert!(
+        left > promised - 90 && left <= promised,
+        "{left} s left, {promised} promised"
+    );
 
     // « Resume the schedule »: the room's setpoint again.
     order("valve_override", Value::from("none")).await;

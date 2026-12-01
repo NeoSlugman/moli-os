@@ -438,33 +438,62 @@ impl Rules {
             return Some(rule);
         }
         live().find(|r| {
-            let theirs: Vec<&str> = r.key.split(' ').collect();
-            theirs.len() == words.len()
-                && theirs.iter().zip(&words).all(|(a, b)| {
+            // Word by word without a per-rule allocation: same word count, each
+            // word exact or a typo away.
+            let mut theirs = r.key.split(' ');
+            words.iter().all(|b| match theirs.next() {
+                Some(a) => {
                     // A number, or a short word, is exact (2700 is not 2200; open is not oven).
-                    a == b
+                    a == *b
                         || (a.chars().count() > 4
                             && !a.chars().any(|c| c.is_ascii_digit())
                             && !b.chars().any(|c| c.is_ascii_digit())
                             && within_one_edit(a, b)
                             && !known.contains(b))
-                })
+                }
+                None => false,
+            }) && theirs.next().is_none()
         })
     }
 }
 
 /// Whether two words are at most one insertion, deletion or substitution apart.
 fn within_one_edit(a: &str, b: &str) -> bool {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    if a.len().abs_diff(b.len()) > 1 {
+    if a == b {
+        return true;
+    }
+    let ca = a.chars().count();
+    let cb = b.chars().count();
+    if ca.abs_diff(cb) > 1 {
         return false;
     }
-    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let (ra, rb) = (&a[common..], &b[common..]);
-    match ra.len().cmp(&rb.len()) {
-        std::cmp::Ordering::Equal => ra[1..] == rb[1..],
-        std::cmp::Ordering::Greater => ra[1..] == rb[..],
-        std::cmp::Ordering::Less => ra[..] == rb[1..],
+    // Walk the byte offsets of the common prefix without allocating.
+    let mut off_a = 0_usize;
+    let mut off_b = 0_usize;
+    for (x, y) in a.chars().zip(b.chars()) {
+        if x != y {
+            break;
+        }
+        off_a += x.len_utf8();
+        off_b += y.len_utf8();
+    }
+    // The diverging tails are `a[off_a..]` and `b[off_b..]`: at most one char
+    // differs, so either substitute (equal length) or drop one char per side.
+    match ca.cmp(&cb) {
+        std::cmp::Ordering::Equal => {
+            let skip_a = a[off_a..].chars().next().map_or(0, char::len_utf8);
+            let skip_b = b[off_b..].chars().next().map_or(0, char::len_utf8);
+            a[off_a + skip_a..] == b[off_b + skip_b..]
+        }
+        std::cmp::Ordering::Greater => {
+            // `a` holds one extra char: drop it, the tails must then agree.
+            let skip_a = a[off_a..].chars().next().map_or(0, char::len_utf8);
+            a[off_a + skip_a..] == b[off_b..]
+        }
+        std::cmp::Ordering::Less => {
+            let skip_b = b[off_b..].chars().next().map_or(0, char::len_utf8);
+            a[off_a..] == b[off_b + skip_b..]
+        }
     }
 }
 

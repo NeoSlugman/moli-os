@@ -35,6 +35,7 @@
 //! anticipation = true                                 # start comfort steps early
 //! max_anticipation_minutes = 120                      # the longest early start
 //! demand_from = "chaudiere:pompe/on"                  # what shows the house really heats
+//! outdoor = "zwave:42/temperature"                    # a thermometer of its own, else the house's weather
 //! ```
 
 use std::collections::HashSet;
@@ -97,6 +98,12 @@ pub struct House {
     /// house did.
     #[serde(default)]
     pub demand_from: Option<String>,
+    /// The point that says how cold it is outside, the model's other side.
+    /// Without it, [`crate::OUTDOOR`], the house's aggregated weather. A
+    /// house with a thermometer of its own on the north wall teaches on what
+    /// it measures rather than on a forecast.
+    #[serde(default)]
+    pub outdoor: Option<String>,
 }
 
 fn default_delay() -> u32 {
@@ -148,6 +155,13 @@ impl House {
     #[must_use]
     pub fn position(&self, name: &str) -> Option<usize> {
         self.programmes.iter().position(|p| p == name)
+    }
+
+    /// The point the model reads the outside's temperature from: the one
+    /// chosen, else the house's aggregated weather.
+    #[must_use]
+    pub fn outdoor_point(&self) -> &str {
+        self.outdoor.as_deref().unwrap_or(crate::OUTDOOR)
     }
 }
 
@@ -238,6 +252,12 @@ pub fn check(house: &House, rooms: &[Room]) -> anyhow::Result<()> {
         ensure!(
             is_point(demand) && !demand.starts_with(&format!("{INSTANCE}:")),
             "[heating_house] demand_from {demand:?} is not a point (device/key) of another device"
+        );
+    }
+    if let Some(outdoor) = &house.outdoor {
+        ensure!(
+            is_point(outdoor) && !outdoor.starts_with(&format!("{INSTANCE}:")),
+            "[heating_house] outdoor {outdoor:?} is not a point (device/key) of another device"
         );
     }
     Ok(())

@@ -15,10 +15,11 @@
 //! the house is at comfort when the step's hour comes.
 //!
 //! A [`Segment`] is a stretch of the house's temperature curve between two
-//! flips of the house's heat demand (any room asks: the house heats).
-//! Heating segments teach `heat`, cooling segments teach `loss`. A segment
-//! only counts when it ran long enough, moved far enough, and the outside
-//! temperature was known while it ran.
+//! flips of the house's heat demand: what the rooms ask, or, with
+//! `[heating_house] demand_from`, what the house was really doing. Heating
+//! segments teach `heat`, cooling segments teach `loss`. A segment only counts
+//! when it ran long enough, moved far enough, and the outside temperature —
+//! the house's `outdoor` point — was known while it ran.
 
 use std::time::Duration;
 

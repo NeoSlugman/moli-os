@@ -346,6 +346,20 @@ async fn stand_ins_with_outside() -> (Hub, CancellationToken) {
     (hub, cancel)
 }
 
+/// The same, with a second sky: a house that chose `outdoor` reads the
+/// thermometer's device rather than the house's weather.
+async fn stand_ins_with_two_skies() -> (Hub, CancellationToken) {
+    let (hub, cancel) = stand_ins_with_outside().await;
+    spawn_driver(
+        &hub,
+        InstanceId::from("capteur"),
+        Arc::new(Dehors),
+        cancel.clone(),
+    );
+    until(&hub, "capteur:meteo/temperature", 5.0).await;
+    (hub, cancel)
+}
+
 /// The house with the outside stand-in, stopped by `cancel`.
 async fn house_with_outside(
     rooms: Vec<Room>,
@@ -1800,7 +1814,7 @@ fn a_bad_house_is_refused() {
     assert!(house::check(&good(), &rooms()).is_ok());
     assert_eq!(house::key("Vacances d'été"), "vacances_d_ete");
     assert_eq!(house::key(" Télé-travail 2 "), "tele_travail_2");
-    let cases: [fn(&mut House); 10] = [
+    let cases: [fn(&mut House); 12] = [
         |h| h.programmes.clear(),
         |h| h.programmes[1] = String::new(),
         |h| h.programmes[1] = " Normal".into(),
@@ -1811,6 +1825,8 @@ fn a_bad_house_is_refused() {
         |h| h.away_delay = 2000,
         |h| h.demand_from = Some("chauffage:parents/heat_demand".into()),
         |h| h.demand_from = Some("pompe".into()),
+        |h| h.outdoor = Some("chauffage:maison/heating_coeff".into()),
+        |h| h.outdoor = Some("meteo".into()),
     ];
     for (i, change) in cases.iter().enumerate() {
         let mut table = good();
@@ -1819,6 +1835,7 @@ fn a_bad_house_is_refused() {
     }
     let mut observed = good();
     observed.demand_from = Some("chaudiere:pompe/on".into());
+    observed.outdoor = Some("zwave:42/temperature".into());
     assert!(house::check(&observed, &rooms()).is_ok());
     let mut taken = rooms();
     taken[0].id = house::DEVICE.into();
@@ -1852,6 +1869,14 @@ const HOUSE_AT_THE_PUMP_WATTS: &str = r#"
     [heating_house]
     programmes = ["Normal"]
     demand_from = "vannes:pompe/power"
+"#;
+
+/// The same house, taught by a thermometer of its own rather than by the
+/// house's weather (the model reads the point `outdoor` names).
+const HOUSE_AT_ITS_OWN_THERMOMETER: &str = r#"
+    [heating_house]
+    programmes = ["Normal"]
+    outdoor = "capteur:meteo/temperature"
 "#;
 
 /// The house whose thermal model learns in seconds: fast ticks, no noise
@@ -1993,6 +2018,34 @@ async fn a_pump_is_known_by_the_watts_it_draws_too() {
     until(&hub, "vannes:pompe/power", 0.0).await;
     until_bool(&hub, "chauffage:maison/heat_demand", false).await;
     until(&hub, "chauffage:maison/heating_cycles", 1.0).await;
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn the_house_learns_from_the_outdoor_point_it_was_given() {
+    let (hub, cancel) = stand_ins_with_two_skies().await;
+    start(
+        &hub,
+        rooms(),
+        Some(table(HOUSE_AT_ITS_OWN_THERMOMETER)),
+        tune_thermal,
+        &cancel,
+    );
+    // The house's weather is a mild 25 °C: against it the house never cools,
+    // and nothing would teach `loss`. Its own thermometer says 5 °C, and it
+    // is the point the house was told to read.
+    order(&hub, "dehors:meteo/temperature", Value::Float(25.0))
+        .await
+        .unwrap();
+    until(&hub, "capteur:meteo/temperature", 5.0).await;
+    until_bool(&hub, "chauffage:maison/heat_demand", false).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // The room rests at 20.9 °C, then asks for heat: the stretch closed is a
+    // cooling one, valid above 5 °C, void above 25 °C.
+    order(&hub, "maison:piece/value", Value::Float(15.0))
+        .await
+        .unwrap();
+    until(&hub, "chauffage:maison/loss_cycles", 1.0).await;
     cancel.cancel();
 }
 

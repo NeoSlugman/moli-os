@@ -359,6 +359,7 @@ programmes = ["Normal", "Télétravail", "Vacances"]   # le premier est celui pa
 # anticipation = true                                # facultatif : démarrer les créneaux de confort en avance (voir plus bas)
 # max_anticipation_minutes = 120                     # la marge d'avance la plus grande accordée (0 à 480, 0 : off)
 # demand_from = "chaudiere:pompe/on"                 # facultatif : le point qui dit si la maison chauffe vraiment (un interrupteur, des watts)
+# outdoor = "zwave:42/temperature"                   # facultatif : le thermomètre du dehors (défaut dehors:meteo/temperature)
 ```
 
 - **`chauffage:maison`** : `programme` (choix parmi les noms, réglable) ; `today_as` (`none`,
@@ -457,12 +458,13 @@ exposés en lecture sur `chauffage:maison` :
   nuls sinon.
 
 Un **cycle** est une étendue où la demande de chaleur de la maison est constante, bornée par la
-température à l'extérieur (`dehors:meteo/temperature`). Sans `demand_from`, cette demande est
-celle des **pièces** : une pièce demande de la chaleur, la maison chauffe. Ce n'est qu'un
+température à l'extérieur — `dehors:meteo/temperature`, ou le point que nomme `outdoor` (le
+thermomètre d'un mur nord, par exemple, plutôt qu'une prévision). Sans `demand_from`, cette demande
+est celle des **pièces** : une pièce demande de la chaleur, la maison chauffe. Ce n'est qu'un
 **souhait** — une pompe de circuit général, un collecteur, un plancher chauffant chauffent toute
 la maison pendant que les pièces réclament encore, ou se taisent pendant qu'elle tourne. Avec
 `demand_from`, Moli regarde **ce que la maison fait** : un interrupteur vrai (l'`on` de la pompe),
-ou un nombre au-dessus de 0 (ses watts). Ce point est lu, jamais écrit ; un appareil su hors
+ou un nombre au-dessus de 0 (ses watts). Ces points sont lus, jamais écrits ; un appareil hors
 ligne, ou un point qui n'a rien dit, laisse la demande **inconnue** — et une demande inconnue
 n'est pas « la maison ne chauffe pas » : rien n'est appris pendant ce temps, les logs le disent
 une fois. Une étendue de moins de 10 minutes, qui déplace la température de la maison de moins de

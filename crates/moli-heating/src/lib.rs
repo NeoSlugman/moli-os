@@ -100,7 +100,8 @@ use temporary::{Boost, MAX_MINUTES, Timed};
 pub const INSTANCE: &str = "chauffage";
 
 /// The outside air temperature the house's thermal model learns and predicts
-/// against: the outdoor driver's reading, when that driver is present.
+/// against when `[heating_house] outdoor` says nothing: the outdoor driver's
+/// reading, when that driver is present.
 pub const OUTDOOR: &str = "dehors:meteo/temperature";
 
 /// How often the schedule and the valves are looked at.
@@ -1152,7 +1153,7 @@ impl Heating {
         (hrun, runs): (&mut HouseRun, &mut [RoomRun]),
     ) {
         let house_t = self.house_temperature();
-        let t_out = self.fresh(OUTDOOR);
+        let t_out = self.fresh(house.outdoor_point());
         let demand = self.house_demand(house, hrun, runs);
         // An unknown demand is not « the house rests »: nothing is sampled
         // while it lasts, so the tracker's gap voids the stretch in flight

@@ -519,10 +519,25 @@ fn points_of(view: &DeviceView, reader: Reader) -> Vec<String> {
     } else {
         MAX_POINTS
     };
-    writable
+    let visible: Vec<&moli_core::PointSpec> = writable
         .chain(readings)
         .filter(|p| !private(&p.key))
         .filter(|p| reader == Reader::Builder || !pot_climate(view, p))
+        .collect();
+    // Settings some profiles mark as configuration (comfort ranges,
+    // calibrations, intervals) come after the state: on a config-heavy device
+    // (a SONOFF thermometer has seven comfort/calibration points) they filled
+    // the whole window and pushed the live readings (temperature) out of the
+    // prompt — the model then hallucinated a value instead of answering it
+    // (01-12-2026 E2E: « quelle est la température du salon ? »).
+    let mut ordered: Vec<&moli_core::PointSpec> = visible
+        .iter()
+        .copied()
+        .filter(|p| !setting(&p.key, p.semantic))
+        .collect();
+    ordered.extend(visible.iter().copied().filter(|p| setting(&p.key, p.semantic)));
+    ordered
+        .into_iter()
         .take(max)
         .map(|p| {
             let value = view
@@ -1214,6 +1229,79 @@ mod tests {
             }
         }
         assert!(private("wifi") && private("Latitude") && !private("zone"));
+    }
+
+    /// A config-heavy device must not push its live readings out of the point
+    /// window: with seven comfort/calibration points, the thermometer's
+    /// `temperature` must stay in the chat inventory (01-12-2026 E2E: the
+    /// window was full of config and the model hallucinated a value).
+    #[test]
+    fn a_config_heavy_device_keeps_its_readings_in_the_window() {
+        let numeric = || Kind::Numeric {
+            min: None,
+            max: None,
+            step: None,
+        };
+        let config = |key: &str| moli_core::PointSpec {
+            key: key.into(),
+            label: key.into(),
+            kind: numeric(),
+            access: moli_core::Access {
+                read: true,
+                write: true,
+            },
+            unit: Some(moli_core::Unit::Celsius),
+            semantic: moli_core::Semantic::Config,
+        };
+        let mut thermo = named(
+            "z2m:salon",
+            "Thermomètre",
+            "Salon",
+            vec![
+                config("comfort_temperature_min"),
+                config("comfort_temperature_max"),
+                config("comfort_humidity_min"),
+                config("comfort_humidity_max"),
+                config("temperature_units"),
+                config("temperature_calibration"),
+                config("humidity_calibration"),
+            ],
+        );
+        for (key, value) in [
+            ("battery", Value::Float(100.0)),
+            ("temperature", Value::Float(14.8)),
+            ("humidity", Value::Float(52.9)),
+            ("linkquality", Value::Float(30.0)),
+        ] {
+            thermo = with_reading(thermo, key, numeric(), value);
+        }
+        // `with_reading` leaves the unit unset: the thermometer's temperature has one.
+        std::sync::Arc::get_mut(&mut thermo.device)
+            .unwrap()
+            .points
+            .iter_mut()
+            .find(|p| p.key.as_ref() == "temperature")
+            .unwrap()
+            .unit = Some(moli_core::Unit::Celsius);
+        let devices = [thermo];
+        let text = inventory(&devices, &layout(), &[], Reader::Chat);
+        let line = text
+            .lines()
+            .find(|l| l.contains("Thermomètre"))
+            .unwrap_or_default()
+            .to_owned();
+        assert!(line.contains("temperature=14.8 °C"), "{line}");
+        assert!(line.contains("battery=100"), "{line}");
+        // Readings come before the config points, and the window stays 8.
+        assert!(
+            line.find("temperature=").is_some_and(|i| {
+                line.find("comfort_temperature_min").unwrap_or(usize::MAX) > i
+            }),
+            "{line}"
+        );
+        assert!(!line.contains("temperature_calibration"), "{line}");
+        let builder = inventory(&devices, &layout(), &[], Reader::Builder);
+        assert!(builder.contains("temperature=14.8 °C"), "{builder}");
     }
 
     #[test]

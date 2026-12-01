@@ -535,7 +535,12 @@ fn points_of(view: &DeviceView, reader: Reader) -> Vec<String> {
         .copied()
         .filter(|p| !setting(&p.key, p.semantic))
         .collect();
-    ordered.extend(visible.iter().copied().filter(|p| setting(&p.key, p.semantic)));
+    ordered.extend(
+        visible
+            .iter()
+            .copied()
+            .filter(|p| setting(&p.key, p.semantic)),
+    );
     ordered
         .into_iter()
         .take(max)

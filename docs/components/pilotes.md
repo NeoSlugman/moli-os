@@ -358,6 +358,7 @@ programmes = ["Normal", "Télétravail", "Vacances"]   # le premier est celui pa
 # away_mode = "off"                                  # "off" (hors-gel) ou le nom d'un programme
 # anticipation = true                                # facultatif : démarrer les créneaux de confort en avance (voir plus bas)
 # max_anticipation_minutes = 120                     # la marge d'avance la plus grande accordée (0 à 480, 0 : off)
+# demand_from = "chaudiere:pompe/on"                 # facultatif : le point qui dit si la maison chauffe vraiment (un interrupteur, des watts)
 ```
 
 - **`chauffage:maison`** : `programme` (choix parmi les noms, réglable) ; `today_as` (`none`,
@@ -445,6 +446,8 @@ La maison apprend **son** modèle thermique sur ses propres cycles, sans aucune 
 paramétrer : deux coefficients, tous deux auto-appris, gardés d'un redémarrage à l'autre,
 exposés en lecture sur `chauffage:maison` :
 
+- `heat_demand` : ce que la maison faisait au dernier échantillon — la demande que le modèle a
+  retenue (`demand_from` vu, sinon une pièce qui demande) ;
 - `heating_coeff` (°C/h) : la puissance de chauffe effective, vue sur les sondes des pièces —
   la montée de température pendant que la maison chauffe, pertes comprises ;
 - `loss_coeff` (1/h) : la fuite vers l'extérieur — la descente une fois les vannes fermées ;
@@ -453,11 +456,18 @@ exposés en lecture sur `chauffage:maison` :
   `anticipation_lead_minutes` (minutes d'avance) tant que le démarrage anticipé est en cours,
   nuls sinon.
 
-Un **cycle** est une étendue où la demande de chaleur de la maison est constante (une pièce
-demande : la maison chauffe, sinon non), bornée par la température à l'extérieur
-(`dehors:meteo/temperature`). Une étendue de moins de 10 minutes, qui déplace la température de
-la maison de moins de 0,3 °C, ou pendant laquelle l'extérieur a été inconnu, est du bruit : elle
-n'enseigne rien. Une maison silencieuse plus de 5 minutes rend l'étendue en cours caduque.
+Un **cycle** est une étendue où la demande de chaleur de la maison est constante, bornée par la
+température à l'extérieur (`dehors:meteo/temperature`). Sans `demand_from`, cette demande est
+celle des **pièces** : une pièce demande de la chaleur, la maison chauffe. Ce n'est qu'un
+**souhait** — une pompe de circuit général, un collecteur, un plancher chauffant chauffent toute
+la maison pendant que les pièces réclament encore, ou se taisent pendant qu'elle tourne. Avec
+`demand_from`, Moli regarde **ce que la maison fait** : un interrupteur vrai (l'`on` de la pompe),
+ou un nombre au-dessus de 0 (ses watts). Ce point est lu, jamais écrit ; un appareil su hors
+ligne, ou un point qui n'a rien dit, laisse la demande **inconnue** — et une demande inconnue
+n'est pas « la maison ne chauffe pas » : rien n'est appris pendant ce temps, les logs le disent
+une fois. Une étendue de moins de 10 minutes, qui déplace la température de la maison de moins de
+0,3 °C, ou pendant laquelle l'extérieur a été inconnu, est du bruit : elle n'enseigne rien. Une
+maison silencieuse plus de 5 minutes rend l'étendue en cours caduque.
 Chaque cycle appris ajuste le coefficient en moyenne exponentielle (le plus récent pèse 0,3),
 borné : chauffe entre 0,1 et 8 °C/h, pertes entre 0 et 0,5 1/h. **Le modèle n'est prêt qu'après
 3 cycles de chauffe et 2 de refroidissement** ; la température de la maison est la moyenne des

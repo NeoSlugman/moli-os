@@ -17,7 +17,8 @@
 //!   absence itself, are kept across a restart.
 //! - the house's thermal model, learned from its own cycles (any
 //!   `[heating_house]`): `heating_coeff` (°C/h) and `loss_coeff` (1/h) with
-//!   their `heating_cycles` and `loss_cycles`; with `anticipation`,
+//!   their `heating_cycles` and `loss_cycles`, and `heat_demand`, what the
+//!   house was doing when its last segment was sampled; with `anticipation`,
 //!   `anticipation_start` (RFC 3339) and `anticipation_lead_minutes` while
 //!   a comfort step was started early.
 //!
@@ -33,11 +34,12 @@
 //! away_mode = "off"                                   # or a programme's name
 //! anticipation = true                                 # start comfort steps early
 //! max_anticipation_minutes = 120                      # the longest early start
+//! demand_from = "chaudiere:pompe/on"                  # what shows the house really heats
 //! ```
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::ensure;
@@ -87,6 +89,14 @@ pub struct House {
     /// switches the anticipation off even with `anticipation = true`.
     #[serde(default = "default_max_anticipation")]
     pub max_anticipation_minutes: u32,
+    /// The point that shows whether the house is really heating: a pump's
+    /// `on`, a boiler's power, a valve opened. Read, never written; a
+    /// switch, or a number that heats above 0. Without it the house's
+    /// demand is its own wish — one of the rooms asks for heat — and the
+    /// coefficients are learned on what Moli meant rather than on what the
+    /// house did.
+    #[serde(default)]
+    pub demand_from: Option<String>,
 }
 
 fn default_delay() -> u32 {
@@ -224,6 +234,12 @@ pub fn check(house: &House, rooms: &[Room]) -> anyhow::Result<()> {
         "[heating_house] away_mode {:?}: \"off\" or one of the programmes",
         house.away_mode
     );
+    if let Some(demand) = &house.demand_from {
+        ensure!(
+            is_point(demand) && !demand.starts_with(&format!("{INSTANCE}:")),
+            "[heating_house] demand_from {demand:?} is not a point (device/key) of another device"
+        );
+    }
     Ok(())
 }
 
@@ -245,6 +261,8 @@ pub(crate) struct HouseRun {
     /// The early start in force: (moment it was applied, lead in minutes,
     /// the nominal step time it was pulled forward to).
     pub(crate) anticipation: Option<(u64, u32, u64)>,
+    /// `demand_from` said nothing yet, and that was said once.
+    pub(crate) demand_unseen: AtomicBool,
 }
 
 impl HouseRun {
@@ -254,6 +272,20 @@ impl HouseRun {
         Play {
             away: self.away.holds().then_some(self.away_mode),
             ..self.chosen
+        }
+    }
+
+    /// The house's `demand_from` was sampled: a source that says nothing is
+    /// said once — and said again if it speaks in between and drops out,
+    /// since a pump whose state is lost is what stops the house learning.
+    pub(crate) fn note_demand_seen(&self, point: &str, seen: bool) {
+        if seen {
+            self.demand_unseen.store(false, Ordering::Release);
+        } else if !self.demand_unseen.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                %point,
+                "heating: the house's demand_from reports nothing, and nothing is learned until it does"
+            );
         }
     }
 }
@@ -329,8 +361,13 @@ pub(crate) fn house_device(ctx: &DriverCtx, house: &House, rooms: &[Room]) -> De
         ));
     }
     // The house's thermal model, learned from its own cycles ([`crate::thermal`]):
-    // the two coefficients, the cycles that fed each, and the early start in
-    // force (its moment and its lead, `null`/0 without one).
+    // what the house was doing, the two coefficients, the cycles that fed
+    // each, and the early start in force (its moment and its lead,
+    // `null`/0 without one).
+    points.push(flag(
+        "heat_demand",
+        moli_i18n::tr!("pilotes.chauffage.maison.demande_chauffe"),
+    ));
     points.push(PointSpec {
         key: "heating_coeff".into(),
         label: moli_i18n::tr!("pilotes.chauffage.maison.coeff_chauffage").into(),
@@ -463,6 +500,7 @@ impl Heating {
             thermal,
             tracker: thermal::SegmentTracker::new(self.max_gap),
             anticipation: None,
+            demand_unseen: AtomicBool::new(false),
         };
         ctx.set_state(
             &run.id,

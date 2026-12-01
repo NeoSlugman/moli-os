@@ -66,6 +66,37 @@ fn setpoint_point(key: &str, unit: Unit, semantic: Semantic) -> PointSpec {
     }
 }
 
+fn switch_point(key: &str, write: bool) -> PointSpec {
+    PointSpec {
+        key: key.into(),
+        label: key.into(),
+        kind: Kind::Binary,
+        access: Access { read: true, write },
+        unit: None,
+        semantic: Semantic::Other,
+    }
+}
+
+/// A pump's watts: read-only, as sure a sign that the house heats as its
+/// switch (what a `[heating_house]`'s `demand_from` watches).
+fn watts(key: &str) -> PointSpec {
+    PointSpec {
+        key: key.into(),
+        label: key.into(),
+        kind: Kind::Numeric {
+            min: Some(0.0),
+            max: Some(500.0),
+            step: None,
+        },
+        access: Access {
+            read: true,
+            write: false,
+        },
+        unit: Some(Unit::Other("W".into())),
+        semantic: Semantic::Other,
+    }
+}
+
 impl Driver for Valves {
     fn kind(&self) -> &'static str {
         "valves"
@@ -106,14 +137,6 @@ impl Driver for Valves {
             }
             // Presence, as `personnes` tells it: read-only, moved by `set`.
             let presence = ctx.device_id("presence");
-            let flag = |key: &str, write: bool| PointSpec {
-                key: key.into(),
-                label: key.into(),
-                kind: Kind::Binary,
-                access: Access { read: true, write },
-                unit: None,
-                semantic: Semantic::Other,
-            };
             ctx.upsert_device(Device {
                 id: presence.clone(),
                 instance: ctx.instance().clone(),
@@ -123,13 +146,41 @@ impl Driver for Valves {
                 description: None,
                 native_room: None,
                 members: Vec::new(),
-                points: vec![flag("away", false), flag("set", true)],
+                points: vec![switch_point("away", false), switch_point("set", true)],
             });
             ctx.set_state(&presence, "away", Value::Bool(false));
+            // The pump that actually heats, as a house watches it through
+            // `demand_from`: a switch, and the watts it draws.
+            let pompe = ctx.device_id("pompe");
+            ctx.upsert_device(Device {
+                id: pompe.clone(),
+                instance: ctx.instance().clone(),
+                native_name: "pompe".into(),
+                manufacturer: None,
+                model: None,
+                description: None,
+                native_room: None,
+                members: Vec::new(),
+                points: vec![switch_point("on", true), watts("power")],
+            });
+            ctx.set_state(&pompe, "on", Value::Bool(false));
+            ctx.set_state(&pompe, "power", Value::Int(0));
             ctx.ready();
             while let Some(command) = ctx.next_command().await {
                 if command.device.id == presence {
                     ctx.set_state(&presence, "away", command.value.clone());
+                }
+                if command.device.id == pompe {
+                    // The watts follow the switch: a pump that runs draws.
+                    let running = matches!(command.value, Value::Bool(true));
+                    ctx.set_state(&command.device.id, &command.key, command.value.clone());
+                    ctx.set_state(
+                        &command.device.id,
+                        "power",
+                        Value::Int(i64::from(running) * 76),
+                    );
+                    command.reply(Ok(()));
+                    continue;
                 }
                 // « entiere » keeps whole degrees, cut down, without saying so.
                 let value = match command.value.as_f64() {
@@ -1749,7 +1800,7 @@ fn a_bad_house_is_refused() {
     assert!(house::check(&good(), &rooms()).is_ok());
     assert_eq!(house::key("Vacances d'été"), "vacances_d_ete");
     assert_eq!(house::key(" Télé-travail 2 "), "tele_travail_2");
-    let cases: [fn(&mut House); 8] = [
+    let cases: [fn(&mut House); 10] = [
         |h| h.programmes.clear(),
         |h| h.programmes[1] = String::new(),
         |h| h.programmes[1] = " Normal".into(),
@@ -1758,12 +1809,17 @@ fn a_bad_house_is_refused() {
         |h| h.away = Some("chauffage:parents/system_mode".into()),
         |h| h.away_mode = "Absent".into(),
         |h| h.away_delay = 2000,
+        |h| h.demand_from = Some("chauffage:parents/heat_demand".into()),
+        |h| h.demand_from = Some("pompe".into()),
     ];
     for (i, change) in cases.iter().enumerate() {
         let mut table = good();
         change(&mut table);
         assert!(house::check(&table, &rooms()).is_err(), "case {i}");
     }
+    let mut observed = good();
+    observed.demand_from = Some("chaudiere:pompe/on".into());
+    assert!(house::check(&observed, &rooms()).is_ok());
     let mut taken = rooms();
     taken[0].id = house::DEVICE.into();
     assert!(house::check(&good(), &taken).is_err());
@@ -1782,6 +1838,20 @@ const HOUSE_ANTICIPATING: &str = r#"
     [heating_house]
     programmes = ["Normal"]
     anticipation = true
+"#;
+
+/// The same house, learning on what its pump does rather than on what the
+/// rooms ask for (a whole-house pump, one thermometer, no valves of its own).
+const HOUSE_AT_THE_PUMP: &str = r#"
+    [heating_house]
+    programmes = ["Normal"]
+    demand_from = "vannes:pompe/on"
+"#;
+
+const HOUSE_AT_THE_PUMP_WATTS: &str = r#"
+    [heating_house]
+    programmes = ["Normal"]
+    demand_from = "vannes:pompe/power"
 "#;
 
 /// The house whose thermal model learns in seconds: fast ticks, no noise
@@ -1841,6 +1911,88 @@ async fn the_house_learns_its_coefficients_from_its_own_cycles() {
     until(&hub, "chauffage:maison/heating_cycles", 0.0).await;
     until(&hub, "chauffage:maison/loss_cycles", 0.0).await;
     teach_the_house(&hub).await;
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn the_house_learns_from_its_pump_rather_than_from_its_own_wish() {
+    let (hub, cancel) =
+        house_with_outside(rooms(), Some(table(HOUSE_AT_THE_PUMP)), tune_thermal).await;
+    until(&hub, "dehors:meteo/temperature", 5.0).await;
+    until_bool(&hub, "vannes:pompe/on", false).await;
+    // The room is 5 °C under its setpoint: it asks for heat, the pump says
+    // the house does not heat. The house follows the pump, not the wish.
+    order(
+        &hub,
+        "chauffage:parents/occupied_heating_setpoint",
+        Value::Float(20.0),
+    )
+    .await
+    .unwrap();
+    order(&hub, "maison:piece/value", Value::Float(15.0))
+        .await
+        .unwrap();
+    until_bool(&hub, "chauffage:parents/heat_demand", true).await;
+    until_bool(&hub, "chauffage:maison/heat_demand", false).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(&hub, "chauffage:maison/heating_cycles", 0.0).await;
+    until(&hub, "chauffage:maison/loss_cycles", 0.0).await;
+    // Someone else's automation runs the pump: it starts, the house warms.
+    // The stretches it closes are the ones learned, the room's wish aside.
+    order(&hub, "vannes:pompe/on", Value::Bool(true))
+        .await
+        .unwrap();
+    until_bool(&hub, "chauffage:maison/heat_demand", true).await;
+    order(&hub, "maison:piece/value", Value::Float(18.0))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    order(&hub, "vannes:pompe/on", Value::Bool(false))
+        .await
+        .unwrap();
+    until(&hub, "chauffage:maison/heating_cycles", 1.0).await;
+    until(&hub, "chauffage:maison/loss_cycles", 1.0).await;
+    // The room still asks and the pump stays shut: nothing new is learned,
+    // a wish is not a cycle.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for key in ["heating_cycles", "loss_cycles"] {
+        assert_eq!(
+            hub.state(&point(&format!("chauffage:maison/{key}")))
+                .map(|s| s.value),
+            Some(Value::Int(1)),
+            "{key}"
+        );
+    }
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_pump_is_known_by_the_watts_it_draws_too() {
+    let (hub, cancel) =
+        house_with_outside(rooms(), Some(table(HOUSE_AT_THE_PUMP_WATTS)), tune_thermal).await;
+    until(&hub, "dehors:meteo/temperature", 5.0).await;
+    until(&hub, "vannes:pompe/power", 0.0).await;
+    order(&hub, "maison:piece/value", Value::Float(15.0))
+        .await
+        .unwrap();
+    until_bool(&hub, "chauffage:maison/heat_demand", false).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // The switch is what gets written; it is the watts the house reads.
+    order(&hub, "vannes:pompe/on", Value::Bool(true))
+        .await
+        .unwrap();
+    until(&hub, "vannes:pompe/power", 76.0).await;
+    until_bool(&hub, "chauffage:maison/heat_demand", true).await;
+    order(&hub, "maison:piece/value", Value::Float(18.0))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    order(&hub, "vannes:pompe/on", Value::Bool(false))
+        .await
+        .unwrap();
+    until(&hub, "vannes:pompe/power", 0.0).await;
+    until_bool(&hub, "chauffage:maison/heat_demand", false).await;
+    until(&hub, "chauffage:maison/heating_cycles", 1.0).await;
     cancel.cancel();
 }
 

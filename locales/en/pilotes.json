@@ -1179,6 +1179,7 @@
   "pilotes.chauffage.maison.coeff_pertes": "Loss coefficient",
   "pilotes.chauffage.maison.cycles_chauffage": "Heating cycles learned",
   "pilotes.chauffage.maison.cycles_refroidissement": "Cooling cycles learned",
+  "pilotes.chauffage.maison.demande_chauffe": "Heating demand",
   "pilotes.chauffage.maison.anticipation_depart": "Anticipated start",
   "pilotes.chauffage.maison.marge_anticipation": "Anticipation lead",
   "pilotes.solcast.config_invalide": "Solcast: invalid settings (sites: 1 to 4 rooftop ids like abcd-1234-ef56-7890; calls_per_day at least one per site; a known timezone).",

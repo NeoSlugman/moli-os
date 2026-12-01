@@ -1153,16 +1153,57 @@ impl Heating {
     ) {
         let house_t = self.house_temperature();
         let t_out = self.fresh(OUTDOOR);
-        let demand = runs.iter().any(|r| r.demand == Some(true));
-        if let Some(t) = house_t
-            && let Some(segment) = hrun.tracker.sample(now_ms(), Some(t), t_out, demand)
+        let demand = self.house_demand(house, hrun, runs);
+        // An unknown demand is not « the house rests »: nothing is sampled
+        // while it lasts, so the tracker's gap voids the stretch in flight
+        // rather than teaching a cooling the house never ran.
+        if let Some(heating) = demand
+            && let Some(t) = house_t
+            && let Some(segment) = hrun.tracker.sample(now_ms(), Some(t), t_out, heating)
         {
             let _ = hrun
                 .thermal
                 .absorb(segment, self.min_segment, self.min_delta);
         }
-        Self::show_thermal(ctx, hrun);
+        Self::show_thermal(ctx, hrun, demand);
         self.anticipate(ctx, house, hrun, runs, (house_t, t_out));
+    }
+
+    /// What the house asks for, as the model should read it: its
+    /// `demand_from` point when it has one (a pump's `on`, a power in watts
+    /// — what the house did, not what Moli meant), else whether one of the
+    /// rooms asks for heat. `None`: the watched point says nothing, and a
+    /// house whose demand is unknown teaches nothing.
+    fn house_demand(&self, house: &House, hrun: &HouseRun, runs: &[RoomRun]) -> Option<bool> {
+        let Some(point) = &house.demand_from else {
+            return Some(runs.iter().any(|r| r.demand == Some(true)));
+        };
+        let seen = self.actuator_heats(point);
+        hrun.note_demand_seen(point, seen.is_some());
+        seen
+    }
+
+    /// Whether an actuator's point shows the house heating: a switch that
+    /// is on, a number above zero (a pump's watts). A state does not go
+    /// quiet the way a sensor does — it moves when something moves it — so
+    /// its last report stands while its device answers; a device known
+    /// offline, or a point that never reported, says nothing.
+    fn actuator_heats(&self, point: &str) -> Option<bool> {
+        let id = PointId::from(point);
+        let (device, _) = id.split()?;
+        if self
+            .hub
+            .device(&device)
+            .is_some_and(|d| d.online == Some(false))
+        {
+            return None;
+        }
+        match self.hub.state(&id)?.value {
+            Value::Bool(heating) => Some(heating),
+            Value::Int(power) => Some(power > 0),
+            Value::Float(power) => power.is_finite().then_some(power > 0.0),
+            _ => None,
+        }
     }
 
     /// The house's temperature: the mean of the rooms' fresh sensors;
@@ -1288,10 +1329,11 @@ impl Heating {
         }
     }
 
-    /// The house's thermal points: the coefficients, the learned cycles,
-    /// and the early start in force (or its absence).
-    fn show_thermal(ctx: &DriverCtx, hrun: &HouseRun) {
+    /// The house's thermal points: what it was doing, the coefficients, the
+    /// learned cycles, and the early start in force (or its absence).
+    fn show_thermal(ctx: &DriverCtx, hrun: &HouseRun, demand: Option<bool>) {
         let model = hrun.thermal;
+        ctx.set_state(&hrun.id, "heat_demand", Value::Bool(demand == Some(true)));
         ctx.set_state(
             &hrun.id,
             "heating_coeff",

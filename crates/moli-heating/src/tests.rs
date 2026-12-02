@@ -1880,11 +1880,15 @@ const HOUSE_AT_ITS_OWN_THERMOMETER: &str = r#"
 "#;
 
 /// The house whose thermal model learns in seconds: fast ticks, no noise
-/// floor (a segment of any length, any move, counts).
+/// floor (a stretch of any length, any move, however few samples it holds and
+/// however much it jumps between two ticks, counts).
 fn tune_thermal(h: &mut Heating) {
     h.tick = Duration::from_millis(20);
-    h.min_segment = Duration::ZERO;
-    h.min_delta = 0.0;
+    h.thresholds.min_segment = Duration::ZERO;
+    h.thresholds.min_delta = 0.0;
+    h.thresholds.min_fit = 0.0;
+    h.thresholds.min_fit_samples = 0;
+    h.thresholds.max_jump_rate = f64::INFINITY;
 }
 
 /// Teach the house: the room's sensor alternates 15/21 °C against a 5 °C

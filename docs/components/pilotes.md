@@ -467,9 +467,23 @@ la maison pendant que les pièces réclament encore, ou se taisent pendant qu'el
 ou un nombre au-dessus de 0 (ses watts). Ces points sont lus, jamais écrits ; un appareil hors
 ligne, ou un point qui n'a rien dit, laisse la demande **inconnue** — et une demande inconnue
 n'est pas « la maison ne chauffe pas » : rien n'est appris pendant ce temps, les logs le disent
-une fois. Une étendue de moins de 10 minutes, qui déplace la température de la maison de moins de
+une fois. Une étendue de moins de 10 minutes, dont la droite descend (ou monte) de moins de
 0,3 °C, ou pendant laquelle l'extérieur a été inconnu, est du bruit : elle n'enseigne rien. Une
 maison silencieuse plus de 5 minutes rend l'étendue en cours caduque.
+
+**Ce que le modèle retient, c'est la droite ajustée sur tous les échantillons de l'étendue**,
+jamais la différence de ses deux bouts. La température de la maison vient d'ordinaire d'une sonde
+partagée — la moyenne des pièces — et une telle sonde **marche** : un membre se tait, tombe de la
+moyenne, et la maison semble perdre un demi-degré en quatre minutes. Deux bouts laissent cette
+marche seule fixer la pente d'une soirée ; une maison suivie en conditions réelles a ainsi appris
+0,156 1/h de pertes, six fois la descente réellement mesurée de sa nuit. Une droite ajustée n'y
+voit qu'un échantillon parmi l'heure que compte l'étendue, et dit elle-même si les échantillons lui
+apprennent quelque chose : moins de **4 échantillons**, ou un **R² sous 0,7** (la part de la
+variance qu'une droite explique), ou **plus de la moitié du mouvement arrivée d'un bond** — plus de
+**2 °C/h** entre deux échantillons consécutifs, au-dessus des 0,3 °C d'arrondi de la sonde — et
+l'étendue n'enseigne rien. Une étendue qui ne bouge pas n'a pas de variance à expliquer : ce n'est
+pas la droite qui la refuse, c'est le seuil des 0,3 °C. Chaque étendue écartée est dite en `debug`
+avec sa pente, son R² et ses bonds : c'est là que remonte un coefficient qui n'a pas de sens.
 Chaque cycle appris ajuste le coefficient en moyenne exponentielle (le plus récent pèse 0,3),
 borné : chauffe entre 0,1 et 8 °C/h, pertes entre 0 et 0,5 1/h. **Le modèle n'est prêt qu'après
 3 cycles de chauffe et 2 de refroidissement** ; la température de la maison est la moyenne des

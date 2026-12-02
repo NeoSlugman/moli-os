@@ -518,7 +518,7 @@ impl Heating {
                 lifted,
             },
             thermal,
-            tracker: thermal::SegmentTracker::new(self.max_gap),
+            tracker: thermal::SegmentTracker::new(self.max_gap, self.thresholds.max_jump_rate),
             anticipation: None,
             demand_unseen: AtomicBool::new(false),
         };

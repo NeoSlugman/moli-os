@@ -321,11 +321,12 @@ pub struct Heating {
     airing_hold: Duration,
     fresh: Duration,
     minute: Duration,
-    /// The house's thermal model ([`thermal`]): a segment shorter than this
-    /// or moving less than [`Self::min_delta`] is noise, and a quiet stretch
-    /// longer than this voids the segment in flight.
-    min_segment: Duration,
-    min_delta: f64,
+    /// The house's thermal model ([`thermal`]): a segment shorter than
+    /// [`thermal::Thresholds::min_segment`], moving less than
+    /// [`thermal::Thresholds::min_delta`], or whose samples a line does not
+    /// explain is noise and teaches nothing, and a quiet stretch longer than
+    /// [`Self::max_gap`] voids the segment in flight.
+    thresholds: thermal::Thresholds,
     max_gap: Duration,
     /// The absence point said once to be writable.
     away_refused: AtomicBool,
@@ -348,8 +349,7 @@ impl Heating {
             airing_hold: hand::AIRING_HOLD,
             fresh: FRESH,
             minute: Duration::from_secs(60),
-            min_segment: thermal::MIN_SEGMENT,
-            min_delta: thermal::MIN_DELTA,
+            thresholds: thermal::Thresholds::default(),
             max_gap: thermal::MAX_GAP,
             away_refused: AtomicBool::new(false),
         }
@@ -1161,10 +1161,19 @@ impl Heating {
         if let Some(heating) = demand
             && let Some(t) = house_t
             && let Some(segment) = hrun.tracker.sample(now_ms(), Some(t), t_out, heating)
+            && !hrun.thermal.absorb(segment, &self.thresholds)
         {
-            let _ = hrun
-                .thermal
-                .absorb(segment, self.min_segment, self.min_delta);
+            // What the stretch showed and why it was refused: the one thing a
+            // coefficient that makes no sense leads back to.
+            tracing::debug!(
+                room = %hrun.id,
+                heating,
+                minutes = segment.duration().as_secs() / 60,
+                drift = segment.drift(),
+                fit = segment.fit.and_then(thermal::Fit::r2),
+                jumps = segment.fit.map_or(0.0, thermal::Fit::jumps),
+                "heating: the house's stretch taught nothing"
+            );
         }
         Self::show_thermal(ctx, hrun, demand);
         self.anticipate(ctx, house, hrun, runs, (house_t, t_out));

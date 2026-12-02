@@ -20,6 +20,15 @@
 //! segments teach `heat`, cooling segments teach `loss`. A segment only counts
 //! when it ran long enough, moved far enough, and the outside temperature —
 //! the house's `outdoor` point — was known while it ran.
+//!
+//! What is learned is the slope of the [`Fit`] — the line fitted to all the
+//! stretch's samples — never the difference between its two ends. The house's
+//! temperature usually comes from a sensor shared by a whole floor, and such a
+//! sensor steps: one member goes quiet, drops out of the average, and half a
+//! degree is gone in four minutes. Two endpoints let that step alone set the
+//! slope of an evening; a fitted line makes it one sample among the hour's
+//! worth the stretch holds, and says for itself whether a line explains the
+//! samples at all.
 
 use std::time::Duration;
 
@@ -41,12 +50,164 @@ pub const MAX_GAP: Duration = Duration::from_secs(5 * 60);
 /// The forgetting of the exponential average: the newest segment's weight.
 pub const ALPHA: f64 = 0.3;
 
+/// The share of a segment's variance its fitted line must explain for the
+/// segment to teach anything. Below it the stretch is noise, not a curve.
+pub const MIN_FIT: f64 = 0.7;
+
+/// Samples a segment must hold to be a curve: two points take any slope,
+/// three begin to say what the house did between them.
+pub const MIN_FIT_SAMPLES: u32 = 4;
+
+/// A house's temperature does not move faster than this (°C/h) between two
+/// consecutive samples. A house does not lose half a degree in a quarter of
+/// an hour: when the sensor it learns on jumps that far, it stepped — a member
+/// of the average went quiet — rather than the house having moved. The floor
+/// of [`MIN_DELTA`] keeps a sensor's own rounding out of the count.
+pub const MAX_JUMP_RATE: f64 = 2.0;
+
+/// The share of a segment's move allowed to arrive in jumps above
+/// [`MAX_JUMP_RATE`]. Over it, the step made the segment, not the cycle.
+pub const MAX_JUMP_SHARE: f64 = 0.5;
+
 /// A loss below this (1/h) is treated as zero for the closed form.
 pub const LOSS_EPS: f64 = 1e-4;
 
 /// Segments learned before the house may anticipate anything.
 pub const MIN_HEAT_SEGMENTS: u32 = 3;
 pub const MIN_LOSS_SEGMENTS: u32 = 2;
+
+/// What a closed segment must show before it teaches the model anything.
+/// The driver keeps one; a test that learns in seconds relaxes the floors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Thresholds {
+    /// Shorter than this, the stretch is sensor chatter, not a cycle.
+    pub min_segment: Duration,
+    /// Moving less than this (°C) along its fitted line: noise.
+    pub min_delta: f64,
+    /// The least R² ([`Fit::r2`]) worth learning from.
+    pub min_fit: f64,
+    /// Fewer samples than this: not a curve, two points.
+    pub min_fit_samples: u32,
+    /// The rate (°C/h) past which a sample-to-sample jump is the sensor
+    /// stepping. [`f64::INFINITY`] lets every jump through.
+    pub max_jump_rate: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            min_segment: MIN_SEGMENT,
+            min_delta: MIN_DELTA,
+            min_fit: MIN_FIT,
+            min_fit_samples: MIN_FIT_SAMPLES,
+            max_jump_rate: MAX_JUMP_RATE,
+        }
+    }
+}
+
+/// A straight line fitted to a segment's samples, kept in the memory of a few
+/// sums — what the least-squares fit needs, updated as each sample arrives.
+///
+/// Three things come out of it, and the model spends all three: the slope
+/// ([`Fit::slope`], °C/h), which is what `heat` and `loss` are learned from;
+/// the house's average temperature over the stretch ([`Fit::mean`]); and how
+/// far the samples stray from the line ([`Fit::r2`], [`Fit::jumps`]), which is
+/// what keeps a sensor that steps, or that chatter, from teaching the house a
+/// curve it never ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fit {
+    n: u32,
+    /// Hours since the segment's start and the house's temperature then: the
+    /// sums of x, y, x², xy and y² the normal equations read.
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    sxy: f64,
+    syy: f64,
+    /// The move (°C) that arrived in jumps no house makes: consecutive samples
+    /// further apart in time than [`MAX_JUMP_RATE`] allows, and further in
+    /// temperature than [`MIN_DELTA`] — under that, the sensor's rounding.
+    jumps: f64,
+    /// The sample before this one, to weigh the jump between the two.
+    last: Option<(f64, f64)>,
+}
+
+impl Fit {
+    /// A sample: the hours since the segment's start, the house's temperature
+    /// then, and the rate a jump between two samples may reach.
+    pub fn push(&mut self, hours: f64, t: f64, max_jump_rate: f64) {
+        if !hours.is_finite() || !t.is_finite() {
+            return;
+        }
+        if let Some((at, was)) = self.last {
+            let span = hours - at;
+            let step = t - was;
+            if span > 0.0 && step.abs() >= MIN_DELTA && (step / span).abs() > max_jump_rate {
+                self.jumps += step.abs();
+            }
+        }
+        self.n = self.n.saturating_add(1);
+        self.sx += hours;
+        self.sy += t;
+        self.sxx += hours * hours;
+        self.sxy += hours * t;
+        self.syy += t * t;
+        self.last = Some((hours, t));
+    }
+
+    /// The samples it holds.
+    #[must_use]
+    pub fn samples(self) -> u32 {
+        self.n
+    }
+
+    /// The move (°C) that arrived in jumps no house makes.
+    #[must_use]
+    pub fn jumps(self) -> f64 {
+        self.jumps
+    }
+
+    /// The line's slope (°C/h): `None` under two samples, or over two samples
+    /// taken at the same hour.
+    #[must_use]
+    pub fn slope(self) -> Option<f64> {
+        let (n, span) = self.variance_of_time()?;
+        let slope = (n * self.sxy - self.sx * self.sy) / span;
+        slope.is_finite().then_some(slope)
+    }
+
+    /// The house's average temperature over the stretch (°C).
+    #[must_use]
+    pub fn mean(self) -> Option<f64> {
+        (self.n > 0)
+            .then(|| self.sy / f64::from(self.n))
+            .filter(|v| v.is_finite())
+    }
+
+    /// The share of the samples' variance the line explains (0.0 to 1.0).
+    /// `None` when the samples never moved in temperature: a flat stretch
+    /// proves nothing either way, and teaches nothing.
+    #[must_use]
+    pub fn r2(self) -> Option<f64> {
+        let (n, span) = self.variance_of_time()?;
+        let spread = n * self.syy - self.sy * self.sy;
+        if span <= f64::EPSILON || spread <= f64::EPSILON {
+            return None;
+        }
+        let cross = n * self.sxy - self.sx * self.sy;
+        let r2 = (cross * cross) / (span * spread);
+        r2.is_finite().then_some(r2.clamp(0.0, 1.0))
+    }
+
+    /// `n` and the denominator of the slope: `None` under two samples, or
+    /// when none of them is separated in time.
+    fn variance_of_time(self) -> Option<(f64, f64)> {
+        (self.n >= 2).then(|| {
+            let n = f64::from(self.n);
+            (n, n * self.sxx - self.sx * self.sx)
+        })
+    }
+}
 
 /// A stretch of the house's temperature curve between two flips of the
 /// house's heat demand, as the [`SegmentTracker`] closes it.
@@ -61,6 +222,9 @@ pub struct Segment {
     pub t_end: f64,
     /// The outside's average over it (°C); `None`: it was not known.
     pub t_out_avg: Option<f64>,
+    /// The line fitted to its samples; `None` for a segment no tracker ran —
+    /// the two ends then carry the lesson between them, on their own.
+    pub fit: Option<Fit>,
 }
 
 impl Segment {
@@ -70,37 +234,83 @@ impl Segment {
         Duration::from_millis(self.to_ms.saturating_sub(self.from_ms))
     }
 
-    /// Its temperature move (°C), up positive.
+    /// Its temperature move (°C), up positive — between its two ends, which is
+    /// how much a single step of a shared sensor can make it look like the
+    /// house moved. The model learns on [`Self::drift`].
     #[must_use]
     pub fn delta(self) -> f64 {
         self.t_end - self.t_start
     }
 
-    /// The house's average temperature over it (°C).
+    /// How fast the house moved along the fitted line (°C/h). A segment
+    /// without a fit falls back on its two ends.
+    #[must_use]
+    pub fn slope(self) -> Option<f64> {
+        if let Some(fit) = self.fit {
+            return fit.slope();
+        }
+        hours_of(self).map(|hours| self.delta() / hours)
+    }
+
+    /// The move (°C) the line says the house made while the segment ran: the
+    /// slope spent over its length, which a step at its far end does not
+    /// inflate the way [`Self::delta`] does.
+    #[must_use]
+    pub fn drift(self) -> f64 {
+        self.slope()
+            .and_then(|slope| hours_of(self).map(|hours| slope * hours))
+            .unwrap_or_else(|| self.delta())
+    }
+
+    /// The house's average temperature over it (°C): the mean of its samples,
+    /// the midpoint of its ends when it has none.
     #[must_use]
     pub fn t_in_avg(self) -> f64 {
-        f64::midpoint(self.t_start, self.t_end)
+        self.fit
+            .and_then(Fit::mean)
+            .unwrap_or_else(|| f64::midpoint(self.t_start, self.t_end))
+    }
+
+    /// Whether the line fitted to the samples is one worth learning from:
+    /// enough of them to be a curve, a slope they agree on, and the move
+    /// arriving as drift rather than as a sensor stepping. What the samples
+    /// cannot say (a stretch that never moved has no variance to explain)
+    /// disqualifies nothing — [`Thresholds::min_delta`] is what refuses a
+    /// stretch that moved too little. A segment no tracker ran has nothing to
+    /// answer for.
+    #[must_use]
+    pub fn well_fitted(self, over: &Thresholds) -> bool {
+        let Some(fit) = self.fit else {
+            return true;
+        };
+        fit.samples() >= over.min_fit_samples
+            && self.slope().is_some()
+            && fit.r2().is_none_or(|r2| r2 >= over.min_fit)
+            && fit.jumps() <= self.drift().abs() * MAX_JUMP_SHARE
     }
 
     /// A heating segment worth learning `heat` from: it heated, it ran long
-    /// enough, it moved the house up far enough, and the outside was known.
+    /// enough, the line through its samples rose far enough, the outside was
+    /// known, and that line is one worth learning from.
     #[must_use]
-    pub fn valid_heating(self, min_segment: Duration, min_delta: f64) -> bool {
+    pub fn valid_heating(self, over: &Thresholds) -> bool {
         self.heating
-            && self.duration() >= min_segment
-            && self.delta() >= min_delta
+            && self.duration() >= over.min_segment
+            && self.drift() >= over.min_delta
             && self.t_out_avg.is_some()
+            && self.well_fitted(over)
     }
 
     /// A cooling segment worth learning `loss` from: the house cooled far
     /// enough over a long enough stretch, warmer than the outside all
     /// along (a house colder than the outside teaches nothing).
     #[must_use]
-    pub fn valid_cooling(self, min_segment: Duration, min_delta: f64) -> bool {
+    pub fn valid_cooling(self, over: &Thresholds) -> bool {
         !self.heating
-            && self.duration() >= min_segment
-            && -self.delta() >= min_delta
+            && self.duration() >= over.min_segment
+            && -self.drift() >= over.min_delta
             && self.t_out_avg.is_some_and(|out| self.t_in_avg() > out)
+            && self.well_fitted(over)
     }
 }
 
@@ -111,27 +321,31 @@ pub struct SegmentTracker {
     /// The house's demand as last seen (`None`: no sample yet).
     demand: Option<bool>,
     /// The stretch in flight: its start, its temperature, the outside's
-    /// running average over it.
+    /// running average over it, the line fitted to its samples.
     start_ms: Option<u64>,
     t_start: Option<f64>,
     out_sum: f64,
     out_n: u32,
+    fit: Fit,
     /// The last fresh sample, whatever the demand was.
     last_ms: Option<u64>,
     max_gap: Duration,
+    max_jump_rate: f64,
 }
 
 impl SegmentTracker {
     #[must_use]
-    pub fn new(max_gap: Duration) -> Self {
+    pub fn new(max_gap: Duration, max_jump_rate: f64) -> Self {
         Self {
             demand: None,
             start_ms: None,
             t_start: None,
             out_sum: 0.0,
             out_n: 0,
+            fit: Fit::default(),
             last_ms: None,
             max_gap,
+            max_jump_rate,
         }
     }
 
@@ -156,6 +370,7 @@ impl SegmentTracker {
             self.t_start = None;
             self.out_sum = 0.0;
             self.out_n = 0;
+            self.fit = Fit::default();
         }
         let t = house_t.filter(|v| v.is_finite())?;
         let mut closed: Option<Segment> = None;
@@ -164,24 +379,45 @@ impl SegmentTracker {
                 self.out_sum += out;
                 self.out_n += 1;
             }
+            let hours = hours_since(self.start_ms.unwrap_or(now_ms), now_ms);
+            self.fit.push(hours, t, self.max_jump_rate);
         } else {
-            closed = self.demand.map(|heating| Segment {
-                heating,
-                from_ms: self.start_ms.unwrap_or(now_ms),
-                to_ms: now_ms,
-                t_start: self.t_start.unwrap_or(t),
-                t_end: t,
-                t_out_avg: (self.out_n > 0).then_some(self.out_sum / f64::from(self.out_n)),
+            closed = self.demand.map(|heating| {
+                // The sample that flips the demand belongs to both stretches,
+                // as its two ends are: it closes the one, it opens the other.
+                let from = self.start_ms.unwrap_or(now_ms);
+                let mut fit = self.fit;
+                fit.push(hours_since(from, now_ms), t, self.max_jump_rate);
+                Segment {
+                    heating,
+                    from_ms: from,
+                    to_ms: now_ms,
+                    t_start: self.t_start.unwrap_or(t),
+                    t_end: t,
+                    t_out_avg: (self.out_n > 0).then_some(self.out_sum / f64::from(self.out_n)),
+                    fit: (fit.samples() > 0).then_some(fit),
+                }
             });
             self.start_ms = Some(now_ms);
             self.t_start = Some(t);
             self.out_sum = 0.0;
             self.out_n = 0;
+            self.fit = Fit::default();
+            self.fit.push(0.0, t, self.max_jump_rate);
         }
         self.demand = Some(demand);
         self.last_ms = Some(now_ms);
         closed
     }
+}
+
+/// The stretch's length in hours, the x axis a [`Fit`] is fitted along. A
+/// stretch of more than four billion milliseconds is not a cycle: it is the
+/// clock having gone away, and it is read as long as it can be.
+#[must_use]
+fn hours_since(from_ms: u64, to_ms: u64) -> f64 {
+    let span = u32::try_from(to_ms.saturating_sub(from_ms)).unwrap_or(u32::MAX);
+    f64::from(span) / 3_600_000.0
 }
 
 /// The house's learned thermal state: two coefficients, and how many valid
@@ -237,22 +473,23 @@ impl ThermalModel {
     /// A closed segment: heating teaches `heat`, cooling teaches `loss`.
     /// Whether anything was learned.
     #[must_use]
-    pub fn absorb(&mut self, segment: Segment, min_segment: Duration, min_delta: f64) -> bool {
-        if segment.valid_heating(min_segment, min_delta) {
-            let Some(hours) = hours_of(segment) else {
+    pub fn absorb(&mut self, segment: Segment, over: &Thresholds) -> bool {
+        if segment.valid_heating(over) {
+            let Some(slope) = segment.slope() else {
                 return false;
             };
             let t_out = segment.t_out_avg.unwrap_or(0.0);
             // The observed rise is the power minus the losses of the mean
-            // gap: `heat = dT/dt + loss·(Tin − Tout)`.
-            let observed = (segment.delta() / hours + self.loss * (segment.t_in_avg() - t_out))
+            // gap: `heat = dT/dt + loss·(Tin − Tout)`, dT/dt being the fitted
+            // slope rather than the two ends' difference.
+            let observed = (slope + self.loss * (segment.t_in_avg() - t_out))
                 .clamp(HEAT_RANGE.0, HEAT_RANGE.1);
             self.heat = ema(self.heat, observed, self.heat_samples == 0);
             self.heat_samples = self.heat_samples.saturating_add(1);
             return true;
         }
-        if segment.valid_cooling(min_segment, min_delta) {
-            let Some(hours) = hours_of(segment) else {
+        if segment.valid_cooling(over) {
+            let Some(slope) = segment.slope() else {
                 return false;
             };
             let gap = segment.t_in_avg() - segment.t_out_avg.unwrap_or(0.0);
@@ -261,7 +498,7 @@ impl ThermalModel {
             }
             // The observed cooling is the losses of the mean gap:
             // `loss = (−dT/dt) / (Tin − Tout)`.
-            let observed = ((-segment.delta()) / hours / gap).clamp(LOSS_RANGE.0, LOSS_RANGE.1);
+            let observed = ((-slope) / gap).clamp(LOSS_RANGE.0, LOSS_RANGE.1);
             self.loss = ema(self.loss, observed, self.loss_samples == 0);
             self.loss_samples = self.loss_samples.saturating_add(1);
             return true;
@@ -369,7 +606,43 @@ mod tests {
             t_start,
             t_end,
             t_out_avg: t_out,
+            fit: None,
         }
+    }
+
+    /// A stretch as a tracker would hand it over: from the samples it gathered
+    /// (minutes since its start, the house's temperature then), with the line
+    /// fitted through them.
+    fn stretched(heating: bool, samples: &[(u64, f64)], t_out: Option<f64>) -> Segment {
+        let (from, t_start) = samples[0];
+        let (to, t_end) = samples[samples.len() - 1];
+        let mut fit = Fit::default();
+        for (minute, t) in samples {
+            let hours = f64::from(u32::try_from(*minute).unwrap_or(u32::MAX)) / 60.0;
+            fit.push(hours, *t, MAX_JUMP_RATE);
+        }
+        Segment {
+            heating,
+            from_ms: from * 60_000,
+            to_ms: to * 60_000,
+            t_start,
+            t_end,
+            t_out_avg: t_out,
+            fit: (fit.samples() > 0).then_some(fit),
+        }
+    }
+
+    /// A house cooling 0.45 °C/h for three hours against a 4 °C outside: the
+    /// twelve samples of a stretch whose curve a line does explain.
+    fn an_easy_evening() -> Vec<(u64, f64)> {
+        (0u64..12)
+            .map(|i| {
+                (
+                    i * 15,
+                    18.875 - f64::from(u32::try_from(i).unwrap_or(u32::MAX)) * 0.1125,
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -411,7 +684,7 @@ mod tests {
 
     #[test]
     fn the_tracker_splits_the_house_at_each_flip_of_its_demand() {
-        let mut tracker = SegmentTracker::new(MAX_GAP);
+        let mut tracker = SegmentTracker::new(MAX_GAP, MAX_JUMP_RATE);
         let now = 0u64;
         // First sample: the baseline, nothing closed.
         assert_eq!(tracker.sample(now, Some(21.0), Some(5.0), false), None);
@@ -439,7 +712,7 @@ mod tests {
 
     #[test]
     fn a_quiet_house_voids_the_segment_in_flight() {
-        let mut tracker = SegmentTracker::new(MAX_GAP);
+        let mut tracker = SegmentTracker::new(MAX_GAP, MAX_JUMP_RATE);
         assert_eq!(tracker.sample(0, Some(21.0), Some(5.0), false), None);
         // Six minutes of quiet: the stretch in flight (started at t0) is
         // void; the flip starts a fresh stretch at the new stamp.
@@ -461,31 +734,62 @@ mod tests {
 
     #[test]
     fn an_unknown_outside_keeps_the_segment_open_without_an_average() {
-        let mut tracker = SegmentTracker::new(MAX_GAP);
+        let mut tracker = SegmentTracker::new(MAX_GAP, MAX_JUMP_RATE);
         assert_eq!(tracker.sample(0, Some(21.0), None, false), None);
         let seg = tracker.sample(60_000, Some(20.0), None, true).unwrap();
         assert_eq!(seg.t_out_avg, None);
     }
 
     #[test]
+    fn the_tracker_fits_the_line_through_a_stretch_s_samples() {
+        let mut tracker = SegmentTracker::new(MAX_GAP, MAX_JUMP_RATE);
+        // A cooling stretch, one sample a minute, each 0.1 °C below the last.
+        for i in 0..5u64 {
+            let t = 19.0 - f64::from(u32::try_from(i).unwrap_or(u32::MAX)) * 0.1;
+            assert_eq!(tracker.sample(i * 60_000, Some(t), Some(5.0), false), None);
+        }
+        let cooled = tracker
+            .sample(5 * 60_000, Some(18.5), Some(5.0), true)
+            .unwrap();
+        assert_eq!(
+            cooled.fit.map(Fit::samples),
+            Some(6),
+            "the sample that flips the demand closes the stretch it belongs to"
+        );
+        assert!(cooled.well_fitted(&Thresholds::default()));
+        assert!(
+            cooled
+                .fit
+                .is_some_and(|fit| fit.r2().is_some_and(|r2| r2 > 0.99)),
+            "a house that slid down evenly reads as a line"
+        );
+        assert!(
+            cooled
+                .fit
+                .is_some_and(|fit| fit.jumps() == 0.0 && fit.slope().is_some_and(|s| s < 0.0)),
+            "0.1 °C a minute is drift, not a step"
+        );
+    }
+
+    #[test]
     fn a_segment_counts_when_it_ran_long_moved_far_and_the_outside_was_known() {
         let good = segment(true, 30, 16.0, 18.0, Some(5.0));
-        assert!(good.valid_heating(MIN_SEGMENT, MIN_DELTA));
+        assert!(good.valid_heating(&Thresholds::default()));
         let short = segment(true, 5, 16.0, 18.0, Some(5.0));
-        assert!(!short.valid_heating(MIN_SEGMENT, MIN_DELTA), "too short");
+        assert!(!short.valid_heating(&Thresholds::default()), "too short");
         let flat = segment(true, 30, 16.0, 16.2, Some(5.0));
-        assert!(!flat.valid_heating(MIN_SEGMENT, MIN_DELTA), "too flat");
+        assert!(!flat.valid_heating(&Thresholds::default()), "too flat");
         let blind = segment(true, 30, 16.0, 18.0, None);
         assert!(
-            !blind.valid_heating(MIN_SEGMENT, MIN_DELTA),
+            !blind.valid_heating(&Thresholds::default()),
             "outside unknown"
         );
         let cooled = segment(false, 30, 18.0, 16.0, Some(5.0));
-        assert!(cooled.valid_cooling(MIN_SEGMENT, MIN_DELTA));
-        assert!(!cooled.valid_heating(MIN_SEGMENT, MIN_DELTA));
+        assert!(cooled.valid_cooling(&Thresholds::default()));
+        assert!(!cooled.valid_heating(&Thresholds::default()));
         // Colder than the outside: nothing cooled, nothing learned.
         let warm_outside = segment(false, 30, 8.0, 7.0, Some(10.0));
-        assert!(!warm_outside.valid_cooling(MIN_SEGMENT, MIN_DELTA));
+        assert!(!warm_outside.valid_cooling(&Thresholds::default()));
     }
 
     #[test]
@@ -495,16 +799,14 @@ mod tests {
         // no loss learned yet: heat = 3 °C/h + 0.
         assert!(model.absorb(
             segment(true, 30, 16.0, 17.5, Some(5.0)),
-            MIN_SEGMENT,
-            MIN_DELTA
+            &Thresholds::default()
         ));
         assert_eq!(model.heat_samples(), 1);
         assert!((model.heat() - 3.0).abs() < 1e-9, "{}", model.heat());
         // A second, weaker one: the average, not the latest, rules.
         assert!(model.absorb(
             segment(true, 30, 16.0, 17.0, Some(5.0)),
-            MIN_SEGMENT,
-            MIN_DELTA
+            &Thresholds::default()
         ));
         let expected = ALPHA * 2.0 + (1.0 - ALPHA) * 3.0;
         assert!((model.heat() - expected).abs() < 1e-9, "{}", model.heat());
@@ -517,12 +819,168 @@ mod tests {
         // outside (gap 13.5): loss = (2 °C/h) / 13.5.
         assert!(model.absorb(
             segment(false, 30, 19.0, 18.0, Some(5.0)),
-            MIN_SEGMENT,
-            MIN_DELTA
+            &Thresholds::default()
         ));
         assert_eq!(model.loss_samples(), 1);
         let expected = 2.0 / 13.5;
         assert!((model.loss() - expected).abs() < 1e-9, "{}", model.loss());
+    }
+
+    #[test]
+    fn the_line_through_the_samples_agrees_with_the_ends_of_a_house_that_cooled() {
+        // Three hours of an evening: down 1.24 °C against a 4 °C outside, the
+        // samples of a house that really cooled. The line through the samples
+        // teaches what the line through the two ends teaches — the fit is a
+        // guard, not a different reading of a good stretch.
+        let curve = stretched(false, &an_easy_evening(), Some(4.0));
+        assert_eq!(curve.fit.map(Fit::samples), Some(12));
+        assert!(
+            curve
+                .fit
+                .is_some_and(|fit| fit.r2().is_some_and(|r2| r2 > 0.99))
+        );
+        let mut learned = ThermalModel::default();
+        assert!(learned.absorb(curve, &Thresholds::default()));
+        let ends = segment(false, 165, 18.875, 17.6375, Some(4.0));
+        let mut remembered = ThermalModel::default();
+        assert!(remembered.absorb(ends, &Thresholds::default()));
+        // (−0.45 °C/h) over the 14.26 °C gap the samples average.
+        assert!(
+            (learned.loss() - 0.45 / 14.256_25).abs() < 1e-6,
+            "{}",
+            learned.loss()
+        );
+        assert!(
+            (learned.loss() - remembered.loss()).abs() < 1e-9,
+            "the fit and the ends: {} vs {}",
+            learned.loss(),
+            remembered.loss()
+        );
+    }
+
+    #[test]
+    fn a_sensor_that_stepped_teaches_nothing() {
+        // The shared thermometer's flaw, seen in a real house: two of its
+        // members go quiet and the house's average loses 0.9 °C in five
+        // minutes. Twenty-five minutes like that, read at its two ends, are a
+        // house cooling at 2.2 °C/h — and a loss coefficient of 0.148, six
+        // times what the evening measured. Read as the curve it is, two flat
+        // halves and a step in between, the stretch teaches nothing.
+        let stepped = stretched(
+            false,
+            &[
+                (0, 19.0),
+                (5, 19.0),
+                (10, 19.0),
+                (15, 18.1),
+                (20, 18.1),
+                (25, 18.1),
+            ],
+            Some(4.0),
+        );
+        assert!(stepped.delta() < -0.89, "the ends see a cliff");
+        assert!(
+            stepped.fit.is_some_and(|fit| fit.jumps() > 0.89),
+            "the step is counted as a step"
+        );
+        assert!(!stepped.well_fitted(&Thresholds::default()));
+        let mut model = ThermalModel::default();
+        assert!(!model.absorb(stepped, &Thresholds::default()));
+        assert_eq!(model.loss_samples(), 0, "the house keeps what it knew");
+        // The same stretch through its two ends is the bug, kept honest here.
+        let mut fooled = ThermalModel::default();
+        assert!(fooled.absorb(
+            segment(false, 25, 19.0, 18.1, Some(4.0)),
+            &Thresholds::default()
+        ));
+        assert!((fooled.loss() - 0.148).abs() < 0.002, "{}", fooled.loss());
+    }
+
+    #[test]
+    fn samples_that_chatter_about_a_trend_teach_nothing() {
+        // A sensor that goes back and forth by half a degree while the house
+        // drifts down: a slope is always there to be read (0.74 °C/h), but no
+        // line explains those samples, and most of the move arrives in jumps.
+        let chattering = stretched(
+            false,
+            &[
+                (0, 18.0),
+                (10, 18.6),
+                (20, 18.2),
+                (30, 18.8),
+                (40, 18.4),
+                (50, 19.0),
+                (60, 18.6),
+                (70, 19.2),
+            ],
+            Some(5.0),
+        );
+        assert!(
+            chattering.drift() >= MIN_DELTA,
+            "the flatness gate is not what refuses it: {}",
+            chattering.drift()
+        );
+        assert!(
+            chattering
+                .fit
+                .is_some_and(|fit| fit.r2().is_some_and(|r2| r2 < MIN_FIT)),
+            "a line explains little of it"
+        );
+        let mut model = ThermalModel::default();
+        assert!(!model.absorb(chattering, &Thresholds::default()));
+        assert_eq!(model.loss_samples(), 0);
+    }
+
+    #[test]
+    fn two_samples_are_not_a_curve() {
+        // Two ends and nothing between them: any slope fits. The model asks
+        // for MIN_FIT_SAMPLES before it believes one.
+        let thin = stretched(false, &[(0, 19.0), (30, 18.0)], Some(4.0));
+        assert_eq!(thin.fit.map(Fit::samples), Some(2));
+        assert!(!thin.well_fitted(&Thresholds::default()));
+        let mut model = ThermalModel::default();
+        assert!(!model.absorb(thin, &Thresholds::default()));
+        // A driver that takes thin stretches anyway — a house whose sensors
+        // report once an hour — still learns from them.
+        let relaxed = Thresholds {
+            min_fit_samples: 2,
+            min_fit: 0.0,
+            max_jump_rate: f64::INFINITY,
+            ..Thresholds::default()
+        };
+        assert!(model.absorb(thin, &relaxed));
+        assert!((model.loss() - 2.0 / 14.5).abs() < 1e-9, "{}", model.loss());
+    }
+
+    #[test]
+    fn the_fit_reads_a_straight_line_and_nothing_else() {
+        let mut fit = Fit::default();
+        fit.push(0.0, 10.0, MAX_JUMP_RATE);
+        assert_eq!(fit.slope(), None, "one sample is not a line");
+        assert_eq!(fit.r2(), None);
+        assert_eq!(fit.mean(), Some(10.0));
+        let mut rising = Fit::default();
+        for (hour, t) in [(0.0, 16.0), (1.0, 18.0), (2.0, 20.0)] {
+            rising.push(hour, t, f64::INFINITY);
+        }
+        assert_eq!(rising.samples(), 3);
+        assert!((rising.slope().unwrap() - 2.0).abs() < 1e-9);
+        assert!((rising.mean().unwrap() - 18.0).abs() < 1e-9);
+        assert!(rising.r2().is_some_and(|r2| (r2 - 1.0).abs() < 1e-9));
+        // A flat stretch never moved: no R² to judge it by.
+        let mut flat = Fit::default();
+        for hour in [0.0, 1.0, 2.0] {
+            flat.push(hour, 18.0, f64::INFINITY);
+        }
+        assert_eq!(flat.slope(), Some(0.0));
+        assert_eq!(flat.r2(), None);
+        // A jump the sensor's own rounding does not count: under MIN_DELTA it
+        // is rounding, whatever its rate.
+        let mut rounding = Fit::default();
+        for (hour, t) in [(0.0, 18.0), (0.05, 18.1), (0.1, 18.0)] {
+            rounding.push(hour, t, MAX_JUMP_RATE);
+        }
+        assert_eq!(rounding.jumps(), 0.0, "0.1 °C is the sensor's step");
     }
 
     #[test]
@@ -531,15 +989,17 @@ mod tests {
         // Down 6 °C in a minute against a 7 °C gap: the bound says 0.5.
         assert!(model.absorb(
             segment(false, 1, 20.0, 14.0, Some(10.0)),
-            Duration::ZERO,
-            0.0
+            &Thresholds {
+                min_segment: Duration::ZERO,
+                min_delta: 0.0,
+                ..Thresholds::default()
+            },
         ));
         assert_eq!(model.loss(), LOSS_RANGE.1);
         // Five minutes, however valid it looks: too short for the default.
         assert!(!model.absorb(
             segment(true, 5, 16.0, 20.0, Some(5.0)),
-            MIN_SEGMENT,
-            MIN_DELTA
+            &Thresholds::default()
         ));
         assert_eq!(model.heat_samples(), 0);
     }
@@ -551,16 +1011,14 @@ mod tests {
         for _ in 0..MIN_HEAT_SEGMENTS {
             let _ = model.absorb(
                 segment(true, 30, 16.0, 17.5, Some(5.0)),
-                MIN_SEGMENT,
-                MIN_DELTA,
+                &Thresholds::default(),
             );
         }
         assert!(!model.ready(), "cooling missing");
         for _ in 0..MIN_LOSS_SEGMENTS {
             let _ = model.absorb(
                 segment(false, 30, 19.0, 18.0, Some(5.0)),
-                MIN_SEGMENT,
-                MIN_DELTA,
+                &Thresholds::default(),
             );
         }
         assert!(model.ready());
@@ -573,15 +1031,13 @@ mod tests {
         for _ in 0..MIN_HEAT_SEGMENTS {
             let _ = model.absorb(
                 segment(true, 30, 16.0, 17.5, Some(5.0)),
-                MIN_SEGMENT,
-                MIN_DELTA,
+                &Thresholds::default(),
             );
         }
         for _ in 0..MIN_LOSS_SEGMENTS {
             let _ = model.absorb(
                 segment(false, 30, 19.0, 18.0, Some(5.0)),
-                MIN_SEGMENT,
-                MIN_DELTA,
+                &Thresholds::default(),
             );
         }
         // A long needed lead is capped at the house's maximum.

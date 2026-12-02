@@ -38,7 +38,12 @@ pub const HEAT_RANGE: (f64, f64) = (0.1, 8.0);
 pub const LOSS_RANGE: (f64, f64) = (0.0, 0.5);
 
 /// A segment shorter than this is sensor noise, not a cycle.
-pub const MIN_SEGMENT: Duration = Duration::from_secs(10 * 60);
+/// A cycle lasts this long, at least. A house's heating is an hour-scale
+/// affair — the good cycles watched in a real house ran from one to four and a
+/// half hours — while a sensor that steps does it in a quarter of an hour.
+/// Below half an hour a stretch is an episode, not a cycle: it teaches
+/// nothing, and it is too short to be allowed to seed a coefficient.
+pub const MIN_SEGMENT: Duration = Duration::from_secs(30 * 60);
 
 /// A segment that moves the house's temperature by less than this (°C) is
 /// noise: it teaches nothing.
@@ -46,9 +51,6 @@ pub const MIN_DELTA: f64 = 0.3;
 
 /// A quiet house longer than this voids the segment in flight.
 pub const MAX_GAP: Duration = Duration::from_secs(5 * 60);
-
-/// The forgetting of the exponential average: the newest segment's weight.
-pub const ALPHA: f64 = 0.3;
 
 /// The share of a segment's variance its fitted line must explain for the
 /// segment to teach anything. Below it the stretch is noise, not a curve.
@@ -68,6 +70,29 @@ pub const MAX_JUMP_RATE: f64 = 2.0;
 /// The share of a segment's move allowed to arrive in jumps above
 /// [`MAX_JUMP_RATE`]. Over it, the step made the segment, not the cycle.
 pub const MAX_JUMP_SHARE: f64 = 0.5;
+
+/// A house's average does not rise faster than this (°C/h). Underfloor heating
+/// coming back from its setback has been seen at 2.4 °C/h in a real house; a
+/// fitted line steeper than this is a sensor having moved, not a house
+/// warming — the steps a shared average makes ran at 6 to 7 °C/h.
+pub const MAX_RISE: f64 = 4.0;
+
+/// The loss rate (1/h) past which a stretch is not a house cooling. At
+/// 0.2 /h a 15 °C gap empties the house of its heat at 3 °C/h; a real house
+/// watched in conditions measured 0.026 and 0.034 over its own nights, and a
+/// 15-minute fluke of a stepped sensor offered 0.28 to 0.38.
+pub const MAX_LOSS: f64 = 0.2;
+
+/// The least the model remembers, and the most.
+///
+/// The floor ([`MEMORY_HOURS`]) is what keeps a short cycle from having the
+/// last word before the house has said much: a half-hour stretch moves a
+/// coefficient by a fifth of the way, not all the way. The ceiling
+/// ([`MAX_MEMORY_HOURS`]) is what keeps a model that has watched a winter from
+/// going deaf: past two days of watched cycles, a night still moves it nearly
+/// a tenth, so a heat pump that ages or a window left open is learned again.
+pub const MEMORY_HOURS: f64 = 2.0;
+pub const MAX_MEMORY_HOURS: f64 = 48.0;
 
 /// A loss below this (1/h) is treated as zero for the closed form.
 pub const LOSS_EPS: f64 = 1e-4;
@@ -91,6 +116,17 @@ pub struct Thresholds {
     /// The rate (°C/h) past which a sample-to-sample jump is the sensor
     /// stepping. [`f64::INFINITY`] lets every jump through.
     pub max_jump_rate: f64,
+    /// The fastest a house's average rises (°C/h). Steeper, the fitted line is
+    /// a sensor that moved, not a house that warmed.
+    pub max_rise: f64,
+    /// The loss rate (1/h) past which a stretch is not a house cooling.
+    pub max_loss: f64,
+    /// The least the model remembers whatever it has watched: the floor of the
+    /// memory a cycle is weighed against. `0.0` lets every cycle have the last
+    /// word; a larger value makes the model slower to learn before it has seen
+    /// much. The hours it has actually watched count too, up to
+    /// [`MAX_MEMORY_HOURS`].
+    pub memory_hours: f64,
 }
 
 impl Default for Thresholds {
@@ -101,6 +137,9 @@ impl Default for Thresholds {
             min_fit: MIN_FIT,
             min_fit_samples: MIN_FIT_SAMPLES,
             max_jump_rate: MAX_JUMP_RATE,
+            max_rise: MAX_RISE,
+            max_loss: MAX_LOSS,
+            memory_hours: MEMORY_HOURS,
         }
     }
 }
@@ -297,8 +336,11 @@ impl Segment {
     /// worth saying out loud when a stretch is refused: a house too short or
     /// too still to teach anything is the house being itself, not a filtered
     /// cycle.
-    #[must_use]
-    pub fn is_candidate(self, over: &Thresholds) -> bool {
+    /// The shape of a cycle the model learns from, before its samples are
+    /// asked whether they make a line and whether the move is one a house
+    /// makes: long enough, the outside known, and moving the way the demand
+    /// says it should.
+    fn shares_shape(self, over: &Thresholds) -> bool {
         let moves = if self.heating {
             self.drift()
         } else {
@@ -307,26 +349,67 @@ impl Segment {
         moves >= over.min_delta && self.duration() >= over.min_segment && self.t_out_avg.is_some()
     }
 
+    /// Whether the stretch has the shape of a cycle and a move a house is
+    /// capable of. Whether its samples make a line at all is
+    /// [`Segment::well_fitted`] — the other half of [`Segment::valid_heating`]
+    /// and [`Segment::valid_cooling`], and the one worth saying out loud when
+    /// a stretch is refused: a house too short or too still to teach anything
+    /// is the house being itself, not a filtered cycle.
+    #[must_use]
+    pub fn is_candidate(self, over: &Thresholds) -> bool {
+        self.shares_shape(over) && self.moves_like_a_house(over)
+    }
+
+    /// Whether the line the samples made is one a house makes: rising no
+    /// faster than [`Thresholds::max_rise`], falling no faster than its loss
+    /// rate allows. A sensor that stepped makes a line steeper than any
+    /// building, and it is the one thing no amount of fitting forgives. A
+    /// stretch whose line says nothing is the fit's business, not this one's.
+    #[must_use]
+    pub fn moves_like_a_house(self, over: &Thresholds) -> bool {
+        let Some(slope) = self.slope() else {
+            return true;
+        };
+        if self.heating {
+            return slope <= over.max_rise;
+        }
+        match self.t_out_avg {
+            // A house colder than the outside is not losing heat to it; that
+            // stretch is refused elsewhere, not here.
+            Some(out) if self.t_in_avg() > out => -slope / (self.t_in_avg() - out) <= over.max_loss,
+            _ => true,
+        }
+    }
+
     /// Why a refused stretch is worth saying out loud: only when it had the
-    /// shape of a cycle and its own samples did not make a line. A stretch
-    /// that never had that shape — too short, too still, the outside unknown —
-    /// is the house being itself, and says nothing about the model. `None`:
+    /// shape of a cycle and its own samples condemned it — they did not make
+    /// a line, or the line they made is one no house makes. A stretch that
+    /// never had that shape — too short, too still, the outside unknown — is
+    /// the house being itself, and says nothing about the model. `None`:
     /// nothing to report.
     #[must_use]
     pub fn why_refused(self, over: &Thresholds) -> Option<&'static str> {
-        if !self.is_candidate(over) || self.well_fitted(over) {
+        if !self.shares_shape(over) {
             return None;
         }
-        // A stretch no tracker ran is always well fitted, so a fit is here.
-        let fit = self.fit?;
-        if fit.samples() < over.min_fit_samples {
-            Some("too few samples to be a curve")
-        } else if self.slope().is_none() {
-            Some("its samples share no instant")
-        } else if fit.r2().is_some_and(|r2| r2 < over.min_fit) {
-            Some("a line explains little of it")
+        if let Some(fit) = self.fit {
+            if fit.samples() < over.min_fit_samples {
+                return Some("too few samples to be a curve");
+            }
+            if self.slope().is_none() {
+                return Some("its samples share no instant");
+            }
+            if fit.r2().is_some_and(|r2| r2 < over.min_fit) {
+                return Some("a line explains little of it");
+            }
+            if fit.jumps() > self.drift().abs() * MAX_JUMP_SHARE {
+                return Some("the move arrived in jumps");
+            }
+        }
+        if self.moves_like_a_house(over) {
+            None
         } else {
-            Some("the move arrived in jumps")
+            Some("no house moves that fast")
         }
     }
 
@@ -459,12 +542,22 @@ fn hours_since(from_ms: u64, to_ms: u64) -> f64 {
 
 /// The house's learned thermal state: two coefficients, and how many valid
 /// segments fed each one.
+///
+/// The hours watched alongside them are not persisted: a restart starts the
+/// counting over at [`Thresholds::memory_hours`], which lets a fresh cycle be
+/// heard again rather than burying the coefficients under everything the
+/// house ever taught. The coefficients themselves survive, in the house's
+/// two points.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct ThermalModel {
     heat: f64,
     loss: f64,
     heat_samples: u32,
     loss_samples: u32,
+    /// The hours of heating the model has watched this run, `heat`'s memory.
+    heat_hours: f64,
+    /// The hours of rest it has watched, `loss`'s memory.
+    loss_hours: f64,
 }
 
 impl ThermalModel {
@@ -477,6 +570,10 @@ impl ThermalModel {
             loss: bounded(loss, LOSS_RANGE),
             heat_samples,
             loss_samples,
+            // The hours start over: the coefficients are kept, the ear is
+            // reopened.
+            heat_hours: 0.0,
+            loss_hours: 0.0,
         }
     }
 
@@ -507,6 +604,20 @@ impl ThermalModel {
         self.heat_samples >= MIN_HEAT_SEGMENTS && self.loss_samples >= MIN_LOSS_SEGMENTS
     }
 
+    /// The hours of heating watched this run: what the next cycle's lesson is
+    /// weighed against, before the floor and the ceiling of
+    /// [`Thresholds::memory_hours`] and [`MAX_MEMORY_HOURS`].
+    #[must_use]
+    pub fn heat_hours(self) -> f64 {
+        self.heat_hours
+    }
+
+    /// The hours of rest watched this run.
+    #[must_use]
+    pub fn loss_hours(self) -> f64 {
+        self.loss_hours
+    }
+
     /// A closed segment: heating teaches `heat`, cooling teaches `loss`.
     /// Whether anything was learned.
     #[must_use]
@@ -521,7 +632,15 @@ impl ThermalModel {
             // slope rather than the two ends' difference.
             let observed = (slope + self.loss * (segment.t_in_avg() - t_out))
                 .clamp(HEAT_RANGE.0, HEAT_RANGE.1);
-            self.heat = ema(self.heat, observed, self.heat_samples == 0);
+            let hours = hours_of(segment);
+            self.heat = blend(
+                self.heat,
+                observed,
+                hours,
+                self.heat_hours.max(over.memory_hours).min(MAX_MEMORY_HOURS),
+                self.heat_samples == 0,
+            );
+            self.heat_hours += hours.unwrap_or(0.0);
             self.heat_samples = self.heat_samples.saturating_add(1);
             return true;
         }
@@ -536,7 +655,15 @@ impl ThermalModel {
             // The observed cooling is the losses of the mean gap:
             // `loss = (−dT/dt) / (Tin − Tout)`.
             let observed = ((-slope) / gap).clamp(LOSS_RANGE.0, LOSS_RANGE.1);
-            self.loss = ema(self.loss, observed, self.loss_samples == 0);
+            let hours = hours_of(segment);
+            self.loss = blend(
+                self.loss,
+                observed,
+                hours,
+                self.loss_hours.max(over.memory_hours).min(MAX_MEMORY_HOURS),
+                self.loss_samples == 0,
+            );
+            self.loss_hours += hours.unwrap_or(0.0);
             self.loss_samples = self.loss_samples.saturating_add(1);
             return true;
         }
@@ -571,13 +698,32 @@ fn hours_of(segment: Segment) -> Option<f64> {
     (hours.is_finite() && hours > 0.0).then_some(hours)
 }
 
-/// The exponential average: `observed` as is when nothing was learned yet,
-/// then its `ALPHA` weight against the running value.
-fn ema(current: f64, observed: f64, first: bool) -> f64 {
+/// The weight of a cycle's lesson, against how much of the house the model
+/// has already watched (`memory`): as much as everything known at that many
+/// hours, a quarter of it at a third of that, a tenth at a tenth.
+#[must_use]
+fn weight(hours: Option<f64>, memory: f64) -> f64 {
+    match hours {
+        Some(hours) if hours.is_finite() && hours > 0.0 && memory.is_finite() => {
+            hours / (hours + memory.max(0.0))
+        }
+        // A cycle with no length taught nothing: a hair of it survives, the
+        // way a sensor that reports only once still moves the average.
+        _ => 0.01,
+    }
+}
+
+/// The running average: `observed` as is when nothing was learned yet, then
+/// its cycle's [`weight`] against the value so far — a cycle as long as what
+/// the model has watched carries the model, one a sensor takes to step barely
+/// moves it.
+#[must_use]
+fn blend(current: f64, observed: f64, hours: Option<f64>, memory: f64, first: bool) -> f64 {
     if first {
         return observed;
     }
-    ALPHA * observed + (1.0 - ALPHA) * current
+    let share = weight(hours, memory);
+    share * observed + (1.0 - share) * current
 }
 
 /// A value kept as its coefficient, or `0.0` (not learned, not usable)
@@ -821,7 +967,7 @@ mod tests {
             !blind.valid_heating(&Thresholds::default()),
             "outside unknown"
         );
-        let cooled = segment(false, 30, 18.0, 16.0, Some(5.0));
+        let cooled = segment(false, 30, 18.0, 17.6, Some(5.0));
         assert!(cooled.valid_cooling(&Thresholds::default()));
         assert!(!cooled.valid_heating(&Thresholds::default()));
         // Colder than the outside: nothing cooled, nothing learned.
@@ -845,8 +991,157 @@ mod tests {
             segment(true, 30, 16.0, 17.0, Some(5.0)),
             &Thresholds::default()
         ));
-        let expected = ALPHA * 2.0 + (1.0 - ALPHA) * 3.0;
+        // The second cycle is half an hour long, and the model has watched
+        // half an hour: the floor of two hours is what it weighs itself
+        // against — a fifth of the way.
+        let share = 0.5 / (0.5 + MEMORY_HOURS.max(0.5));
+        let expected = share * 2.0 + (1.0 - share) * 3.0;
         assert!((model.heat() - expected).abs() < 1e-9, "{}", model.heat());
+    }
+
+    /// A house does not gain two degrees in fifteen minutes, and the shared
+    /// average does it in less when a sensor drops out of the mean. Those
+    /// samples make a perfect line — which is exactly why the slope, and not
+    /// the fit, has to be the one to refuse them.
+    #[test]
+    fn a_line_steeper_than_a_house_rises_teaches_nothing() {
+        // 8 °C/h for three quarters of an hour: R² 1.0, and no house climbs it.
+        let steep: Vec<(u64, f64)> = (0..46u64)
+            .map(|m| {
+                (
+                    m,
+                    16.0 + f64::from(u32::try_from(m).unwrap_or(u32::MAX)) * 8.0 / 60.0,
+                )
+            })
+            .collect();
+        let rising = stretched(true, &steep, Some(4.0));
+        let over = Thresholds::default();
+        assert!(rising.well_fitted(&over), "its samples do make a line");
+        assert!(rising.shares_shape(&over), "and it looks like a cycle");
+        assert!(!rising.moves_like_a_house(&over));
+        assert_eq!(rising.why_refused(&over), Some("no house moves that fast"));
+        let mut model = ThermalModel::default();
+        assert!(!model.absorb(rising, &over));
+        assert_eq!(model.heat_samples(), 0);
+        assert_eq!(model.heat(), 0.0, "the house is none the wiser");
+    }
+
+    /// The same on the way down: 0.38 /h is what a fifteen-minute fluke of a
+    /// stepped sensor taught the model once, against the 0.026 a house really
+    /// measured over its own night.
+    #[test]
+    fn a_line_cooling_faster_than_a_house_loses_teaches_nothing() {
+        // 4 °C/h down against a 14 °C gap: a loss of 0.28, three times what
+        // a building is capable of.
+        let steep: Vec<(u64, f64)> = (0..46u64)
+            .map(|m| {
+                (
+                    m,
+                    18.8 - f64::from(u32::try_from(m).unwrap_or(u32::MAX)) * 4.0 / 60.0,
+                )
+            })
+            .collect();
+        let falling = stretched(false, &steep, Some(4.0));
+        let over = Thresholds::default();
+        assert!(falling.well_fitted(&over));
+        assert!(falling.shares_shape(&over));
+        assert!(!falling.moves_like_a_house(&over));
+        assert_eq!(falling.why_refused(&over), Some("no house moves that fast"));
+        let mut model = ThermalModel::default();
+        assert!(!model.absorb(falling, &over));
+        assert_eq!(model.loss_samples(), 0);
+    }
+
+    /// A night of four hours and a quarter of an hour are not the same
+    /// witness: the long one watched the house the whole time, the short one
+    /// watched a sensor. The lesson is weighted by how long it was learned.
+    #[test]
+    fn a_long_cycle_carries_the_model_a_short_one_barely_moves_it() {
+        let over = Thresholds {
+            min_segment: Duration::ZERO,
+            min_delta: 0.0,
+            min_fit: 0.0,
+            min_fit_samples: 0,
+            max_jump_rate: f64::INFINITY,
+            max_rise: f64::INFINITY,
+            max_loss: f64::INFINITY,
+            ..Thresholds::default()
+        };
+        let mut model = ThermalModel::default();
+        // Four hours at 2.25 °C/h seed the model with what they saw.
+        assert!(model.absorb(segment(true, 240, 16.0, 25.0, Some(4.0)), &over));
+        assert!((model.heat() - 2.25).abs() < 1e-9, "{}", model.heat());
+        // A quarter of an hour insisting on 12 °C/h: a seventeenth of the way
+        // there, against the four hours already watched. An even average would
+        // have jumped thirty.
+        assert!(model.absorb(segment(true, 15, 16.0, 19.0, Some(4.0)), &over));
+        assert!(
+            model.heat() > 2.25 && model.heat() < 3.0,
+            "a quarter-hour barely touched it: {}",
+            model.heat()
+        );
+        // Four hours saying 6 °C/h are worth everything watched so far: half
+        // the model, at once.
+        assert!(model.absorb(segment(true, 240, 16.0, 40.0, Some(4.0)), &over));
+        assert!(
+            model.heat() > 4.0,
+            "four hours weigh half of it: {}",
+            model.heat()
+        );
+        assert_eq!(model.heat_samples(), 3);
+    }
+
+    #[test]
+    fn a_model_that_has_watched_a_winter_still_listens() {
+        let over = Thresholds {
+            min_segment: Duration::ZERO,
+            min_delta: 0.0,
+            min_fit: 0.0,
+            min_fit_samples: 0,
+            max_jump_rate: f64::INFINITY,
+            max_rise: f64::INFINITY,
+            max_loss: f64::INFINITY,
+            memory_hours: 0.0,
+        };
+        let mut model = ThermalModel::default();
+        // Six four-hour nights saying the same thing: twenty-four hours
+        // watched, and the coefficient is what those nights said.
+        for _ in 0..6 {
+            assert!(model.absorb(segment(true, 240, 16.0, 25.0, Some(4.0)), &over));
+        }
+        assert!((model.heat() - 2.25).abs() < 1e-9, "{}", model.heat());
+        assert!((model.heat_hours() - 24.0).abs() < 1e-9);
+        // A night of four hours is worth a sixth of a model that has watched
+        // twenty-four.
+        let previous = model.heat();
+        assert!(model.absorb(segment(true, 240, 16.0, 40.0, Some(4.0)), &over));
+        let expected = previous + 4.0 / (4.0 + 24.0) * (6.0 - previous);
+        assert!(
+            (model.heat() - expected).abs() < 1e-9,
+            "{} vs {expected}",
+            model.heat()
+        );
+        // And the ceiling: two days of watched cycles is as much memory as the
+        // model is allowed to have, so a house that ages is still learned. A
+        // model with no ceiling would be deaf by then — a night would move it
+        // by a hundredth, and a heat pump wearing out would never be noticed.
+        for _ in 0..24 {
+            assert!(model.absorb(segment(true, 240, 16.0, 25.0, Some(4.0)), &over));
+        }
+        assert!(model.heat_hours() > MAX_MEMORY_HOURS);
+        let previous = model.heat();
+        assert!(model.absorb(segment(true, 240, 16.0, 40.0, Some(4.0)), &over));
+        let expected = previous + 4.0 / (4.0 + MAX_MEMORY_HOURS) * (6.0 - previous);
+        assert!(
+            (model.heat() - expected).abs() < 1e-9,
+            "{} vs {expected}",
+            model.heat()
+        );
+        assert!(
+            model.heat() > previous + 0.2,
+            "a night still moves a watched model: {previous} -> {}",
+            model.heat()
+        );
     }
 
     #[test]
@@ -898,20 +1193,20 @@ mod tests {
     #[test]
     fn a_sensor_that_stepped_teaches_nothing() {
         // The shared thermometer's flaw, seen in a real house: two of its
-        // members go quiet and the house's average loses 0.9 °C in five
-        // minutes. Twenty-five minutes like that, read at its two ends, are a
-        // house cooling at 2.2 °C/h — and a loss coefficient of 0.148, six
-        // times what the evening measured. Read as the curve it is, two flat
-        // halves and a step in between, the stretch teaches nothing.
+        // members go quiet and the house's average loses 0.9 °C at once.
+        // Forty minutes like that are a house cooling at 1.35 °C/h — a loss
+        // coefficient of 0.093, three times the 0.026 the same house measured
+        // over its own night. Read as the curve it is, two flat halves and a
+        // step in between, the stretch teaches nothing.
         let stepped = stretched(
             false,
             &[
                 (0, 19.0),
-                (5, 19.0),
-                (10, 19.0),
-                (15, 18.1),
-                (20, 18.1),
-                (25, 18.1),
+                (8, 19.0),
+                (16, 19.0),
+                (24, 18.1),
+                (32, 18.1),
+                (40, 18.1),
             ],
             Some(4.0),
         );
@@ -932,10 +1227,10 @@ mod tests {
         // The same stretch through its two ends is the bug, kept honest here.
         let mut fooled = ThermalModel::default();
         assert!(fooled.absorb(
-            segment(false, 25, 19.0, 18.1, Some(4.0)),
+            segment(false, 40, 19.0, 18.1, Some(4.0)),
             &Thresholds::default()
         ));
-        assert!((fooled.loss() - 0.148).abs() < 0.002, "{}", fooled.loss());
+        assert!((fooled.loss() - 0.093).abs() < 0.002, "{}", fooled.loss());
     }
 
     #[test]
@@ -1028,12 +1323,16 @@ mod tests {
     #[test]
     fn the_coefficients_are_bounded_and_a_short_segment_teaches_nothing() {
         let mut model = ThermalModel::default();
-        // Down 6 °C in a minute against a 7 °C gap: the bound says 0.5.
+        // Down 6 °C in a minute against a 7 °C gap: the bound says 0.5. The
+        // ceiling that believes the house is asked before the bound, so this
+        // one relaxes it too — the bound is the backstop a restored state has
+        // to pass, not the filter a live stretch does.
         assert!(model.absorb(
             segment(false, 1, 20.0, 14.0, Some(10.0)),
             &Thresholds {
                 min_segment: Duration::ZERO,
                 min_delta: 0.0,
+                max_loss: f64::INFINITY,
                 ..Thresholds::default()
             },
         ));

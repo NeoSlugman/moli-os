@@ -80,7 +80,7 @@ pub mod temporary;
 pub mod thermal;
 
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::ensure;
@@ -1254,6 +1254,14 @@ impl Heating {
             return;
         };
         if !house.anticipation || house.max_anticipation_minutes == 0 || !hrun.thermal.ready() {
+            return;
+        }
+        // The house is only ever early because of what it was actually doing.
+        // Without a watched actuator — a `demand_from` that has said nothing
+        // since Moli started — an early start would be a guess about a cycle
+        // nobody saw, against the one rule the model is built on: Moli learns
+        // what the house did, never what it meant.
+        if house.demand_from.is_some() && hrun.demand_unseen.load(Ordering::Acquire) {
             return;
         }
         let play = hrun.playing();

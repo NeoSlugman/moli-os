@@ -289,26 +289,63 @@ impl Segment {
             && fit.jumps() <= self.drift().abs() * MAX_JUMP_SHARE
     }
 
+    /// Whether the stretch has the shape of a cycle the model would learn
+    /// from: long enough, the outside known, and the line through its samples
+    /// moving the way the demand says it should. Whether those samples make a
+    /// line at all is [`Segment::well_fitted`] — the other half of
+    /// [`Segment::valid_heating`] and [`Segment::valid_cooling`], and the one
+    /// worth saying out loud when a stretch is refused: a house too short or
+    /// too still to teach anything is the house being itself, not a filtered
+    /// cycle.
+    #[must_use]
+    pub fn is_candidate(self, over: &Thresholds) -> bool {
+        let moves = if self.heating {
+            self.drift()
+        } else {
+            -self.drift()
+        };
+        moves >= over.min_delta && self.duration() >= over.min_segment && self.t_out_avg.is_some()
+    }
+
+    /// Why a refused stretch is worth saying out loud: only when it had the
+    /// shape of a cycle and its own samples did not make a line. A stretch
+    /// that never had that shape — too short, too still, the outside unknown —
+    /// is the house being itself, and says nothing about the model. `None`:
+    /// nothing to report.
+    #[must_use]
+    pub fn why_refused(self, over: &Thresholds) -> Option<&'static str> {
+        if !self.is_candidate(over) || self.well_fitted(over) {
+            return None;
+        }
+        // A stretch no tracker ran is always well fitted, so a fit is here.
+        let fit = self.fit?;
+        if fit.samples() < over.min_fit_samples {
+            Some("too few samples to be a curve")
+        } else if self.slope().is_none() {
+            Some("its samples share no instant")
+        } else if fit.r2().is_some_and(|r2| r2 < over.min_fit) {
+            Some("a line explains little of it")
+        } else {
+            Some("the move arrived in jumps")
+        }
+    }
+
     /// A heating segment worth learning `heat` from: it heated, it ran long
     /// enough, the line through its samples rose far enough, the outside was
     /// known, and that line is one worth learning from.
     #[must_use]
     pub fn valid_heating(self, over: &Thresholds) -> bool {
-        self.heating
-            && self.duration() >= over.min_segment
-            && self.drift() >= over.min_delta
-            && self.t_out_avg.is_some()
-            && self.well_fitted(over)
+        self.heating && self.is_candidate(over) && self.well_fitted(over)
     }
 
     /// A cooling segment worth learning `loss` from: the house cooled far
     /// enough over a long enough stretch, warmer than the outside all
-    /// along (a house colder than the outside teaches nothing).
+    /// along (a house colder than the outside teaches nothing), and its
+    /// samples made a line.
     #[must_use]
     pub fn valid_cooling(self, over: &Thresholds) -> bool {
         !self.heating
-            && self.duration() >= over.min_segment
-            && -self.drift() >= over.min_delta
+            && self.is_candidate(over)
             && self.t_out_avg.is_some_and(|out| self.t_in_avg() > out)
             && self.well_fitted(over)
     }
@@ -884,6 +921,11 @@ mod tests {
             "the step is counted as a step"
         );
         assert!(!stepped.well_fitted(&Thresholds::default()));
+        assert_eq!(
+            stepped.why_refused(&Thresholds::default()),
+            Some("the move arrived in jumps"),
+            "and the house says so, rather than the model going quiet"
+        );
         let mut model = ThermalModel::default();
         assert!(!model.absorb(stepped, &Thresholds::default()));
         assert_eq!(model.loss_samples(), 0, "the house keeps what it knew");
@@ -1002,6 +1044,12 @@ mod tests {
             &Thresholds::default()
         ));
         assert_eq!(model.heat_samples(), 0);
+        // And nothing to say about it: a stretch too short to be a cycle is
+        // the house being itself, not a cycle the filter refused.
+        assert_eq!(
+            segment(true, 5, 16.0, 20.0, Some(5.0)).why_refused(&Thresholds::default()),
+            None
+        );
     }
 
     #[test]

@@ -1162,17 +1162,24 @@ impl Heating {
             && let Some(t) = house_t
             && let Some(segment) = hrun.tracker.sample(now_ms(), Some(t), t_out, heating)
             && !hrun.thermal.absorb(segment, &self.thresholds)
+            && let Some(reason) = segment.why_refused(&self.thresholds)
         {
-            // What the stretch showed and why it was refused: the one thing a
-            // coefficient that makes no sense leads back to.
+            // A stretch shaped like a cycle, refused by its own samples: the
+            // one thing a coefficient that makes no sense leads back to. A
+            // stretch too short or too still to be a cycle is not reported —
+            // the house at rest says nothing about the model.
             tracing::debug!(
                 room = %hrun.id,
                 heating,
                 minutes = segment.duration().as_secs() / 60,
                 drift = segment.drift(),
-                fit = segment.fit.and_then(thermal::Fit::r2),
+                samples = segment.fit.map_or(0, thermal::Fit::samples),
+                of = self.thresholds.min_fit_samples,
+                r2 = segment.fit.and_then(thermal::Fit::r2),
+                at = self.thresholds.min_fit,
                 jumps = segment.fit.map_or(0.0, thermal::Fit::jumps),
-                "heating: the house's stretch taught nothing"
+                %reason,
+                "heating: a stretch shaped like a cycle taught nothing"
             );
         }
         Self::show_thermal(ctx, hrun, demand);

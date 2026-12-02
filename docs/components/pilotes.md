@@ -467,9 +467,11 @@ la maison pendant que les pièces réclament encore, ou se taisent pendant qu'el
 ou un nombre au-dessus de 0 (ses watts). Ces points sont lus, jamais écrits ; un appareil hors
 ligne, ou un point qui n'a rien dit, laisse la demande **inconnue** — et une demande inconnue
 n'est pas « la maison ne chauffe pas » : rien n'est appris pendant ce temps, les logs le disent
-une fois. Une étendue de moins de 10 minutes, dont la droite descend (ou monte) de moins de
-0,3 °C, ou pendant laquelle l'extérieur a été inconnu, est du bruit : elle n'enseigne rien. Une
-maison silencieuse plus de 5 minutes rend l'étendue en cours caduque.
+une fois. Avec `demand_from`, un modèle qui n'a **jamais vu** la pompe chauffer ne se prononce
+pas non plus : le démarrage anticipé attend, plutôt que de partir d'une maison tenue pour froide.
+Une étendue de moins de **30 minutes**, dont la droite descend (ou monte) de moins de 0,3 °C, ou
+pendant laquelle l'extérieur a été inconnu, est du bruit : elle n'enseigne rien. Une maison
+silencieuse plus de 5 minutes rend l'étendue en cours caduque.
 
 **Ce que le modèle retient, c'est la droite ajustée sur tous les échantillons de l'étendue**,
 jamais la différence de ses deux bouts. La température de la maison vient d'ordinaire d'une sonde
@@ -484,8 +486,23 @@ variance qu'une droite explique), ou **plus de la moitié du mouvement arrivée 
 l'étendue n'enseigne rien. Une étendue qui ne bouge pas n'a pas de variance à expliquer : ce n'est
 pas la droite qui la refuse, c'est le seuil des 0,3 °C. Chaque étendue écartée est dite en `debug`
 avec sa pente, son R² et ses bonds : c'est là que remonte un coefficient qui n'a pas de sens.
-Chaque cycle appris ajuste le coefficient en moyenne exponentielle (le plus récent pèse 0,3),
-borné : chauffe entre 0,1 et 8 °C/h, pertes entre 0 et 0,5 1/h. **Le modèle n'est prêt qu'après
+
+**Et la maison ne chauffe pas 4 °C/h, ni ne refroidit de 0,2 par heure.** Une droite peut être
+bonne sur ses échantillons et décrire une maison qui n'existe pas : un creux dans les watts de la
+pompe, une vanne qui s'ouvre, et voilà une montée qui tient sa pente d'un cran de sonde plutôt
+que du feu. La pente ajustée d'une chauffe ne dépasse donc pas **4 °C/h**, celle d'un repos **0,2
+1/h** — environ six fois la montée (`0,45…0,7 °C/h`) et huit fois la descente (`0,026 1/h`)
+réellement mesurées chez une maison suivie en conditions réelles : au-dessus, l'étendue n'a rien à
+apprendre. Ces plafonds sont distincts des seuils de forme et d'ajustement, et une étendue qui les
+franchit est dite en `debug` pour ce qu'elle est.
+
+**Chaque cycle pèse ses heures.** Le coefficient devient la moyenne pondérée des leçons, un cycle
+comptant `heures / (heures + mémoire)`, où la mémoire est ce que le modèle a regardé depuis le
+démarrage — au moins **2 heures**, au plus **48**. Une soirée de trois quarts d'heure qui tient un
+12 °C/h parce qu'une sonde a marché remonte le coefficient d'un dix-septième ; une nuit de quatre
+heures le porte à moitié, et une maison qui a vu deux jours de cycles reste capable d'apprendre
+qu'une pompe a vieilli. Les coefficients restent **bornés** : chauffe entre 0,1 et 8 °C/h, pertes
+entre 0 et 0,5 1/h. **Le modèle n'est prêt qu'après
 3 cycles de chauffe et 2 de refroidissement** ; la température de la maison est la moyenne des
 sondes des pièces qui répondent, et tout point plus vieux de 30 minutes est ignoré (comme
 ailleurs).
